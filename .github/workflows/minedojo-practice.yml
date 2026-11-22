@@ -37,7 +37,7 @@ jobs:
           python -m py_compile agent/agent.py agent/planner.py agent/model_api.py \
             agent/vision.py agent/minecraft_actions.py scripts/validate_practice.py
 
-  woodcraft:
+  practice-stages:
     needs: offline-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -95,11 +95,52 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" practice-output
           python3 scripts/validate_practice.py --output practice-output
 
+      - name: Run stone-tools against the official Docker environment
+        shell: bash
+        run: |
+          docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap 4g \
+            --pids-limit 512 --shm-size 512m --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace" --workdir /tmp \
+            -e PYTHONPATH=/workspace/practice-package -e PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint xvfb-run docker.io/streetartist/uestc-minecraft-controller \
+            -a python3 -u /workspace/practice-package/practice.py \
+            --package /workspace/agent.zip \
+            --scenes /workspace/practice-package/practice-scenes.json \
+            --output /workspace/stone-practice-output --only stone-tools --no-video
+
+      - name: Validate the stone-tools practice results
+        shell: bash
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" stone-practice-output
+          python3 scripts/validate_practice.py --output stone-practice-output --stage stone-tools
+
+      - name: Run iron-age against the official Docker environment
+        shell: bash
+        run: |
+          docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap 4g \
+            --pids-limit 512 --shm-size 512m --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace" --workdir /tmp \
+            -e PYTHONPATH=/workspace/practice-package -e PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint xvfb-run docker.io/streetartist/uestc-minecraft-controller \
+            -a python3 -u /workspace/practice-package/practice.py \
+            --package /workspace/agent.zip \
+            --scenes /workspace/practice-package/practice-scenes.json \
+            --output /workspace/iron-practice-output --only iron-age --no-video
+
+      - name: Validate the iron-age practice results
+        shell: bash
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" iron-practice-output
+          python3 scripts/validate_practice.py --output iron-practice-output --stage iron-age
+
       - name: Upload world, trace, and agent logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: minedojo-woodcraft-${{ github.run_id }}
-          path: practice-output/
+          name: minedojo-stages-${{ github.run_id }}
+          path: |
+            practice-output/
+            stone-practice-output/
+            iron-practice-output/
           if-no-files-found: warn
           retention-days: 14

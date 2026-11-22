@@ -39,4 +39,4 @@ Both commands pass locally. Docker Desktop is now installed on the Windows host 
 
 ## Remaining review items
 
-- The iron phase is still not a complete furnace/fuel acquisition workflow. It now avoids invalid repeated craft requests, but can wait if the episode never exposes a legal `iron_ingot` or `iron_pickaxe` recipe; the complete chain and state-machine tuning need a full run in the official Linux/Docker environment.
+- The iron phase tracks furnace placement independently, uses public feedback, and prioritizes legal smelting. The final offline package completed the official `stone-tools` and `iron-age` practice scenarios on seeds 43 and 44. [Archived results and package](review/accepted-2026-11-22/).

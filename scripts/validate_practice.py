@@ -29,8 +29,55 @@ from pathlib import Path
 
 RESULT_GLOB = "world-*/result.json"
 
+STAGE_REQUIREMENTS = {
+    "woodcraft": {
+        "scenario_id": "woodcraft",
+        "mode": "tutorial",
+        "termination": "tutorial_goals",
+        "goals": ("log", "planks", "stick", "crafting_table", "wooden_pickaxe"),
+    },
+    "stone-tools": {
+        "scenario_id": "stone-tools",
+        "mode": "tutorial",
+        "termination": "tutorial_goals",
+        "goals": ("wooden_pickaxe", "cobblestone", "stone_pickaxe", "furnace"),
+    },
+    "iron-age": {
+        "scenario_id": "iron-age",
+        "mode": "full",
+        "termination": "iron_pickaxe",
+        "goals": ("log", "planks", "stick", "crafting_table", "wooden_pickaxe",
+                  "cobblestone", "stone_pickaxe", "furnace", "iron_ore",
+                  "iron_ingot", "iron_pickaxe"),
+    },
+}
 
-def _episode_errors(path, index, episode):
+
+def _stage_errors(path, index, episode, stage):
+    requirement = STAGE_REQUIREMENTS[stage]
+    where = f"{path} episodes[{index}]"
+    errors = []
+    scenario = episode.get("scenario")
+    if not isinstance(scenario, dict):
+        return [f"{where}.scenario is missing or not a JSON object"]
+    if scenario.get("id") != requirement["scenario_id"]:
+        errors.append(f"{where}.scenario.id is {scenario.get('id')!r}, expected {requirement['scenario_id']!r}")
+    if scenario.get("mode") != requirement["mode"]:
+        errors.append(f"{where}.scenario.mode is {scenario.get('mode')!r}, expected {requirement['mode']!r}")
+    if episode.get("termination") != requirement["termination"]:
+        errors.append(f"{where}.termination is {episode.get('termination')!r}, expected {requirement['termination']!r}")
+    declared = scenario.get("goals")
+    if not isinstance(declared, list) or tuple(declared) != requirement["goals"]:
+        errors.append(f"{where}.scenario.goals do not match the {stage} goal set")
+    objectives = episode.get("objectives")
+    completed = {item.get("id") for item in objectives if isinstance(item, dict) and item.get("completed") is True} if isinstance(objectives, list) else set()
+    missing = [goal for goal in requirement["goals"] if goal not in completed]
+    if missing:
+        errors.append(f"{where}.objectives missing completed goals: {', '.join(missing)}")
+    return errors
+
+
+def _episode_errors(path, index, episode, stage="woodcraft"):
     where = f"{path} episodes[{index}]"
     if not isinstance(episode, dict):
         return [f"{where} is not a JSON object"]
@@ -38,21 +85,21 @@ def _episode_errors(path, index, episode):
     status = episode.get("status")
     if status != "completed":
         errors.append(f"{where}.status is {status!r}, expected 'completed'")
-    termination = episode.get("termination")
-    if termination != "tutorial_goals":
-        errors.append(f"{where}.termination is {termination!r}, expected 'tutorial_goals'")
     metrics = episode.get("metrics")
     if not isinstance(metrics, dict):
         errors.append(f"{where}.metrics is missing or not a JSON object")
     elif metrics.get("task_success") is not True:
         errors.append(
             f"{where}.metrics.task_success is {metrics.get('task_success')!r}, expected true")
+    errors.extend(_stage_errors(path, index, episode, stage))
     return errors
 
 
-def validate_directory(output):
+def validate_directory(output, stage="woodcraft"):
     """Return a list of human-readable problems; an empty list means valid."""
     output = Path(output)
+    if stage not in STAGE_REQUIREMENTS:
+        return [f"unknown practice stage: {stage}"]
     if not output.is_dir():
         return [f"practice output directory not found: {output}"]
     results = sorted(output.glob(RESULT_GLOB))
@@ -75,7 +122,7 @@ def validate_directory(output):
         if not isinstance(document.get("summary"), dict):
             errors.append(f"{path} must contain a 'summary' JSON object")
         for index, episode in enumerate(episodes):
-            errors.extend(_episode_errors(path, index, episode))
+            errors.extend(_episode_errors(path, index, episode, stage))
     return errors
 
 
@@ -104,8 +151,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("practice-output"),
                         help="directory containing the official world-*/result.json files")
+    parser.add_argument("--stage", choices=tuple(STAGE_REQUIREMENTS), default="woodcraft",
+                        help="official practice stage to validate")
     args = parser.parse_args(argv)
-    errors = validate_directory(args.output)
+    errors = validate_directory(args.output, args.stage)
     if errors:
         for error in errors:
             print(f"PRACTICE_VALIDATION_ERROR: {error}", file=sys.stderr)

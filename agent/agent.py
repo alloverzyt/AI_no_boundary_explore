@@ -59,6 +59,8 @@ IRON_BLOCKS = ("iron_ore",)
 OBSTACLES = ("leaves", "plant", "vine", "grass_fern")
 UNBREAKABLE_BLOCKS = ("bedrock", "barrier", "command_block", "end_portal_frame")
 LIQUID_BLOCKS = ("water", "flowing_water", "lava", "flowing_lava")
+COAL_BLOCKS = ("coal_ore", "coal")
+FUEL_ITEMS = ("coal", "charcoal", "coal_block", "log", "log2", "wood", "planks", "stick")
 DIG_STALL_LIMIT = 120     # 连续有效攻击但无公开进展 -> 有界退出竖井（原木约需 60~80 下）
 
 REACH = 4.0
@@ -148,6 +150,8 @@ class Agent:
         # 打掉后朝掉落点前进一段把物品真正收进背包。
         self.wood_key = None
         self.wood_hits = 0
+        self.wood_relocate_steps = 0
+        self.next_log2_relocation = 8
         self.pickup_steps = 0
         self._pickup_base_log = 0
         self.pickup_target = None
@@ -160,6 +164,20 @@ class Agent:
         self.furnace_prep_steps = 0
         self.furnace_return_steps = 0
         self.furnace_return_last = None
+        self.pillar = None
+        self.pillar_failures = 0
+        self.alcove = None
+        self.alcove_steps = 0
+        self.alcove_table_pos = None
+        self.pending_alcove_floor = None
+        self.furnace_pending = False
+        self.furnace_pending_slot = None
+        self.furnace_confirm_wait = 0
+        self.furnace_fail = 0
+        self.furnace_pos = None
+        self.furnace_placed = False
+        self.fuel_search_steps = 0
+        self.iron_search_steps = 0
         if not STABLE and planner:
             self.planner = planner.make_planner(getattr(self, "config", {}))
         pl = getattr(self, "planner", None)
@@ -170,6 +188,12 @@ class Agent:
         print("[agent] " + msg, flush=True)
 
     # ------------------------------------------------------------ 观测解析
+    @staticmethod
+    def _durability(inventory, item):
+        values = [row.get("cur_durability") for row in inventory
+                  if row.get("item_id") == item and row.get("cur_durability", -1) >= 0]
+        return min(values) if values else None
+
     @staticmethod
     def inv(obs):
         counts, slots, equipped = {}, {}, {}
@@ -589,8 +613,120 @@ class Agent:
         if hit.get("block_name") == "crafting_table" and hit.get("traced_block_x") is not None:
             self.table_pos = (hit["traced_block_x"], hit["traced_block_y"], hit["traced_block_z"])
 
+    def _track_furnace(self, obs):
+        hit = self.hit(obs)
+        if hit.get("block_name") == "furnace" and hit.get("traced_block_x") is not None:
+            self.furnace_pos = (hit["traced_block_x"], hit["traced_block_y"], hit["traced_block_z"])
+
+    def _near_furnace(self, obs):
+        hit = self.hit(obs)
+        if hit.get("block_name") == "furnace" and hit.get("block_distance") is not None:
+            return float(hit["block_distance"]) <= REACH
+        fp = getattr(self, "furnace_pos", None)
+        if fp is None:
+            return False
+        pos = self._p(obs)
+        dx = pos[0] - float(fp[0])
+        dy = pos[1] - float(fp[1])
+        dz = pos[2] - float(fp[2])
+        return abs(dy) <= 2.0 and (dx * dx + dy * dy + dz * dz) ** 0.5 <= 3.0
+
+    @staticmethod
+    def _last_furnace_placement(obs):
+        last = obs.get("last_action")
+        if not isinstance(last, dict) or last.get("action", [None] * 6)[5] != 6:
+            return None
+        delta = last.get("inventory_delta")
+        if not isinstance(delta, dict):
+            return "failed"
+        return "confirmed" if delta.get("furnace", 0) < 0 else "failed"
+
+    def _update_furnace_state(self, obs):
+        if not getattr(self, "furnace_pending", False):
+            return
+        self.furnace_confirm_wait += 1
+        result = self._last_furnace_placement(obs)
+        hit = self.hit(obs)
+        near = hit.get("block_name") == "furnace" and hit.get("block_distance") is not None and float(hit["block_distance"]) <= REACH
+        if result == "confirmed" or near:
+            self.furnace_pending = False
+            self.furnace_pending_slot = None
+            self.furnace_fail = 0
+            self.furnace_placed = True
+            self._track_furnace(obs)
+            return
+        if result == "failed" or self.furnace_confirm_wait > 3:
+            self.furnace_pending = False
+            self.furnace_pending_slot = None
+            self.furnace_fail += 1
+
+    def _send_furnace_place(self, obs, slot):
+        self.furnace_pending = True
+        self.furnace_pending_slot = slot
+        self.furnace_confirm_wait = 0
+        action = slot_action(obs, "place", slot)
+        action[3] = 12
+        return action
+
+    def _fuel_available(self, counts):
+        return any(counts.get(item, 0) > 0 for item in FUEL_ITEMS)
+
+    def _iron_furnace_step(self, obs, counts, slots, craftable):
+        """Prepare a usable furnace and fuel without issuing invalid smelt requests."""
+        if counts.get("iron_ingot", 0) >= 3 or counts.get("iron_pickaxe", 0) > 0:
+            return None
+        if "iron_ingot" in craftable:
+            return None
+        raw_iron = counts.get("iron_ore", 0)
+        if not raw_iron:
+            return None
+        hit = self.hit(obs)
+        if (raw_iron + counts.get("iron_ingot", 0) < 3
+                and _is_any(hit.get("block_name"), IRON_BLOCKS)
+                and self._solid_mine_target(hit)):
+            return None
+        if self.furnace_pending:
+            return self.noop(obs)
+        if counts.get("furnace", 0) > 0 and not self._near_furnace(obs):
+            slot = slots.get("furnace")
+            if slot is not None and self.furnace_fail < 6:
+                hit = self.hit(obs)
+                if self.furnace_fail or (hit.get("traced_block_y") is not None
+                                         and not self._near_surface(obs)):
+                    return self._table_alcove_step(obs, slot, item="furnace")
+                return self._send_furnace_place(obs, slot)
+        if not self._fuel_available(counts):
+            hit = self.hit(obs)
+            name = hit.get("block_name") or ""
+            dist = hit.get("block_distance")
+            if dist is not None and float(dist) <= REACH and _is_any(name, COAL_BLOCKS):
+                self.fuel_search_steps = 0
+                return self.attack(obs)
+            self.fuel_search_steps += 1
+            if self.fuel_search_steps > 240:
+                self.fuel_search_steps = 0
+                return self.turn(obs, amount=6)
+            return self.dig_down(obs) if self.fuel_search_steps % 3 == 0 else self.walk_policy(obs)
+        if self.furnace_pos is not None:
+            pos = self._p(obs)
+            target = self.furnace_pos
+            if target[1] - pos[1] > 1.5:
+                return self._climb_out(obs)
+            desired, distance = self._yaw_to_point(pos, target)
+            orientation = obs.get("orientation") or {}
+            pitch = math.degrees(math.atan2(pos[1] + 0.97 - target[1], distance))
+            aim = self.aim_pitch(obs, pitch)
+            if desired is not None:
+                delta = (desired - float(orientation.get("yaw", 0)) + 180) % 360 - 180
+                aim[4] = 12 + round(delta / 15)
+            if aim[3:5] != [12, 12]:
+                return aim
+            if distance > 1.8:
+                return self.walk(obs, jump=True)
+        return self.noop(obs)
+
     def _near_table(self, obs):
-        """自己算「是否站在工作台旁」：优先用准星，其次用坐标距离。"""
+        """自己算是否站在工作台旁，优先准星，其次公开坐标。"""
         hit = self.hit(obs)
         if hit.get("block_name") == "crafting_table" and hit.get("block_distance") is not None:
             if float(hit["block_distance"]) <= 4.0:
@@ -643,6 +779,14 @@ class Agent:
             self.table_pending = False
             self.table_pending_slot = None
             self.table_placed = True
+            if self.pending_alcove_floor is not None:
+                x, y, z = self.pending_alcove_floor
+                self.alcove_table_pos = (x, y + 1, z)
+                self.table_pos = self.alcove_table_pos
+                self.pending_alcove_floor = None
+                self.alcove = None
+            elif self.table_pos is None:
+                self.table_pos = self._p(obs)
             self.table_fail = 0
             self.table_abandon_logged = False
             self.tbl_wait = 0
@@ -652,6 +796,7 @@ class Agent:
             self.table_pending = False
             self.table_pending_slot = None
             self.table_placed = False
+            self.pending_alcove_floor = None
             self.table_fail = getattr(self, "table_fail", 0) + 1
             self.tbl_wait = 0
             # 失败后换姿势：1) 抬头到 55 度找可放置面 2) 转向 3) 换位置。
@@ -661,7 +806,13 @@ class Agent:
             self.table_recover = "aim" if move == 1 else ("turn" if move == 2 else "walk")
             self.log("table placement failed/unconfirmed (attempt %d)" % self.table_fail)
 
-    def _send_place(self, obs, slot, label="crafting_table"):
+    def _send_place(self, obs, slot, label="crafting_table", *, verified_floor=False):
+        pitch = float((obs.get("orientation") or {}).get("pitch", 0.0))
+        hit = self.hit(obs)
+        traced_y = hit.get("traced_block_y")
+        if pitch > 70.0 and traced_y is not None and not verified_floor:
+            self.log("place %s deferred: recover from steep pitch" % label)
+            return self.aim_pitch(obs, 55)
         self.table_pending = True
         self.table_pending_slot = slot
         self.table_confirm_wait = 0
@@ -710,6 +861,10 @@ class Agent:
                     self.log("table placement abandoned after %d failures" % self.table_fail)
                 return None
             if not self.table_placed or not self._near_table(obs):
+                if (self.alcove is not None or
+                        (self.hit(obs).get("traced_block_y") is not None
+                         and (self.table_fail or not self._near_surface(obs)))):
+                    return self._table_alcove_step(obs, slot)
                 return self._send_place(obs, slot, "crafting_table")
             return None
         if "crafting_table" in craftable and planks >= 4:
@@ -768,33 +923,147 @@ class Agent:
         if log_n >= 1 and planks < 4 and "planks" in craftable:
             self.log("furnace readiness: craft planks")
             return craft_action(obs, "planks")
-        if self._near_surface(obs):
-            if self.furnace_prep_steps < FURNACE_PREP_LIMIT:
-                self.furnace_prep_steps += 1
-                if self.furnace_prep_steps % 20 == 1:
-                    self.log("furnace readiness: surface wood search %d"
-                             % self.furnace_prep_steps)
-                action, _ = self.seek_and_break(obs, LOG_BLOCKS, "wood", up_scan=True)
-                return action
-            self.log("furnace readiness: surface prep timeout -> stop searching")
-            self.furnace_prep_steps = 0
+        if self.furnace_prep_steps >= FURNACE_PREP_LIMIT:
             return None
+        if self._near_surface(obs):
+            self.furnace_prep_steps += 1
+            if self.furnace_prep_steps % 20 == 1:
+                self.log("furnace readiness: surface wood search %d"
+                         % self.furnace_prep_steps)
+            action, _ = self.seek_and_break(obs, LOG_BLOCKS, "wood", up_scan=True)
+            return action
         return self._furnace_return_step(obs)
 
+    def _climb_out(self, obs):
+        """Pillar with a verified jump window and a settled landing."""
+        counts, slots, _ = self.inv(obs)
+        x, y, z = self._p(obs)
+        hit = self.hit(obs)
+        pitch = float((obs.get("orientation") or {}).get("pitch", 0))
+        material = next((name for name in ("dirt", "planks", "stone", "cobblestone")
+                         if counts.get(name, 0) > (8 if name == "cobblestone" else 0)), None)
+        if self.pillar is not None:
+            attempt = self.pillar
+            attempt["age"] += 1
+            if attempt["placed"]:
+                if (abs(y - (attempt["base"] + 1)) < 0.08
+                        and counts.get(attempt["material"], 0) < attempt["count"]):
+                    self.log("pillar landed: y %.2f -> %.2f" % (attempt["base"], y))
+                    self.pillar = None
+                    self.pillar_failures = 0
+                    return self.noop(obs)
+            elif (y >= attempt["base"] + 0.98
+                  and hit.get("traced_block_y") == round(attempt["base"]) - 1
+                  and hit.get("traced_block_x") == math.floor(x)
+                  and hit.get("traced_block_z") == math.floor(z)
+                  and hit.get("block_distance") is not None
+                  and hit["block_distance"] <= REACH
+                  and counts.get(attempt["material"], 0) > 0):
+                attempt["placed"] = True
+                return slot_action(obs, "place", slots[attempt["material"]])
+            if attempt["age"] < 12:
+                return self.noop(obs)
+            self.pillar = None
+            self.pillar_failures += 1
+
+        if material and self.pillar_failures < 2:
+            if pitch < 83:
+                return self.aim_pitch(obs, 90)
+            if (abs(y - round(y)) < 0.08
+                    and hit.get("traced_block_y") == round(y) - 1
+                    and hit.get("traced_block_x") == math.floor(x)
+                    and hit.get("traced_block_z") == math.floor(z)
+                    and not _is_any(hit.get("block_name"), LIQUID_BLOCKS)):
+                self.pillar = {"base": round(y), "material": material,
+                               "count": counts[material], "age": 0, "placed": False}
+                return self.walk(obs, forward=0, jump=True)
+
+        # Keep the heading and the attack held long enough to break a wall block.
+        phase = self.furnace_return_steps % 96
+        if phase == 0:
+            self.pillar_failures = 0
+            return self.turn(obs, amount=6)
+        target_pitch = -15 if phase < 40 else 25
+        if phase > 80:
+            return self.walk(obs, jump=True)
+        if abs(pitch - target_pitch) > 7.5:
+            return self.aim_pitch(obs, target_pitch)
+        if self._solid_mine_target(hit):
+            return self.attack(obs)
+        return self.walk(obs, jump=True)
+
+    @staticmethod
+    def _solid_mine_target(hit):
+        block = hit.get("block_name") or ""
+        distance = hit.get("block_distance")
+        return (distance is not None and distance <= REACH and block
+                and block not in ("none_in_range", "crafting_table", "furnace")
+                and not _is_any(block, LIQUID_BLOCKS + UNBREAKABLE_BLOCKS))
+
+    def _table_alcove_step(self, obs, slot, *, item="crafting_table"):
+        """Dig the adjacent feet-level block, then place on the exposed floor."""
+        x, y, z = self._p(obs)
+        orientation = obs.get("orientation") or {}
+        yaw = float(orientation.get("yaw", 0))
+        hit = self.hit(obs)
+        cell = (math.floor(x), round(y), math.floor(z))
+        if self.alcove is None or self.alcove[0] != cell:
+            self.alcove = (cell, round(yaw / 90) % 4)
+            self.alcove_steps = 0
+        cell, heading = self.alcove
+        self.alcove_steps += 1
+        if self.alcove_steps > 100:
+            heading = (heading + 1) % 4
+            self.alcove = (cell, heading)
+            self.alcove_steps = 1
+        dx, dz = ((0, 1), (-1, 0), (0, -1), (1, 0))[heading]
+        tx, ty, tz = cell[0] + dx, cell[1], cell[2] + dz
+        desired, distance = self._yaw_to_point((x, y, z), (tx, ty, tz))
+        delta = (desired - yaw + 180) % 360 - 180
+        if abs(delta) > 7.5:
+            return self.turn(obs, amount=round(delta / 15))
+        # First clear the feet-level block, then aim lower to hit its floor.
+        adjacent = (hit.get("traced_block_x"), hit.get("traced_block_z")) == (tx, tz)
+        if adjacent and hit.get("traced_block_y") == ty - 1 and self._solid_mine_target(hit):
+            if item == "furnace":
+                return self._send_furnace_place(obs, slot)
+            self.pending_alcove_floor = (tx, ty - 1, tz)
+            return self._send_place(obs, slot, "crafting_table (alcove)", verified_floor=True)
+        if adjacent and hit.get("traced_block_y") == ty and self._solid_mine_target(hit):
+            counts, slots, equipped = self.inv(obs)
+            pick = self._best_pick(counts)
+            if pick and not equipped.get(pick):
+                return slot_action(obs, "equip", slots[pick])
+            return self.attack(obs)
+        height = 0.15 if self.alcove_steps % 12 < 6 else 0.55
+        pitch = math.degrees(math.atan2(y + 1.62 - (ty + height), distance))
+        return self.aim_pitch(obs, pitch)
+
     def _furnace_return_step(self, obs):
-        """深井无台无料：有界回台/向上兜底（替代无限 explore for wood）。"""
+        """深井无台无料：有界回台/向上兜底。"""
         self.furnace_return_steps = getattr(self, "furnace_return_steps", 0) + 1
         if self.furnace_return_steps > FURNACE_RETURN_LIMIT:
             if self.furnace_return_steps == FURNACE_RETURN_LIMIT + 1:
-                self.log("furnace return: bounded attempts exhausted -> stop seek wood")
-            return self.walk_policy(obs)
+                self.log("furnace return: bounded attempts exhausted -> relocate and retry")
+                self.table_fail = 0
+                self.table_abandon_logged = False
+                self.table_placed = False
+                self.furnace_return_steps = 0
+                self.furnace_return_last = None
+                self.relocate = 12
+            return self.walk(obs, forward=1, jump=True)
+        if self.pillar is not None:
+            return self._climb_out(obs)
         tp = getattr(self, "table_pos", None)
         pos = self._p(obs)
         if tp is not None:
+            vertical_delta = float(tp[1]) - pos[1]
+            if vertical_delta > 2.0:
+                return self._climb_out(obs)
             desired, dist = self._yaw_to_point(pos, tp)
             yaw = float((obs.get("orientation") or {}).get("yaw", 0.0))
-            delta = (desired - yaw + 180.0) % 360.0 - 180.0
-            if abs(delta) > 10.0:
+            delta = (desired - yaw + 180.0) % 360.0 - 180.0 if desired is not None else 0
+            if abs(vertical_delta) <= 2.0 and abs(delta) > 10.0:
                 k = max(-12, min(12, int(round(delta / 15.0))))
                 if k:
                     self.log("furnace return: turn toward table (d=%.1f)" % dist)
@@ -1210,9 +1479,13 @@ class Agent:
         counts, slots, equipped = self.inv(observation)
         hit = self.hit(observation)
         self._track_table(observation)
+        self._track_furnace(observation)
         self._update_table_state(observation)
-        if getattr(self, "table_pending", False):
+        self._update_furnace_state(observation)
+        if getattr(self, "table_pending", False) or getattr(self, "furnace_pending", False):
             return self.noop(observation)
+        if self.pillar is not None:
+            return self._climb_out(observation)
         # 放置失败后先做一个有界的换姿势动作，再重试，避免原地死循环。
         recovery = getattr(self, "table_recover", None)
         if recovery is not None:
@@ -1232,6 +1505,8 @@ class Agent:
         cobble = counts.get("cobblestone", 0)
         spick = counts.get("stone_pickaxe", 0)
         furnace = counts.get("furnace", 0)
+        stone_durability = self._durability(observation.get("inventory") or [],
+                                             "stone_pickaxe")
 
         # ===== 目标全部达成 -> 待命 =====
         if self.goals and all(
@@ -1248,6 +1523,24 @@ class Agent:
         # 已有更高一级的镐（石镐/铁镐）时不再回退重走木制；官方里程碑是
         # “曾经合法获得”，旧木镐丢失不撤销已有进度（P1-05）。
         if wpick == 0 and spick == 0 and counts.get("iron_pickaxe", 0) == 0:
+            # Repeated pickups without a plank recipe suggest moving away from this stand.
+            if "planks" in craftable or planks >= 7:
+                self.wood_relocate_steps = 0
+            elif counts.get("log2", 0) >= self.next_log2_relocation and not counts.get("log"):
+                self.next_log2_relocation = counts["log2"] + 6
+                self.wood_relocate_steps = 70
+                self._clear_pickup()
+                self.nav_state = "moving"
+                self.nav_anchor = None
+                return self.turn(observation, amount=6)
+            if self.wood_relocate_steps:
+                self.wood_relocate_steps -= 1
+                pitch = float((observation.get("orientation") or {}).get("pitch", 0))
+                if self.wood_relocate_steps == 69 and abs(pitch) > 10:
+                    return self.aim_pitch(observation, 0)
+                if _is_any(hit.get("block_name"), LIQUID_BLOCKS):
+                    return self.turn(observation, amount=6)
+                return self.nav_step(observation)
             # 原木掉落物捡取优先于继续采集（但别打断可立即完成的木镐合成）。
             if self.pickup_steps > 0 and "wooden_pickaxe" not in craftable:
                 if log_n > self._pickup_base_log:
@@ -1332,7 +1625,9 @@ class Agent:
         # ===== 备用工作台（便携式）=====
         # 思路（用户建议）：与其挖完矿跑回原工作台，不如多囤 4 个木板
         # 做一个「随身工作台」，到矿区就地放下就地合成，省掉回程。
-        if wpick >= 1 and spick == 0 and not getattr(self, "spare_table", False):
+        if (wpick >= 1 and spick == 0 and furnace == 0
+                and (not self.goals or "furnace" not in self.goals)
+                and not getattr(self, "spare_table", False)):
             craftable = set(observation.get("craftable") or [])
             # S04：成品 recipe 已可用时优先制作，不让备用台囤料挡路。
             if "stone_pickaxe" in craftable:
@@ -1364,21 +1659,62 @@ class Agent:
                                                 up_scan=True)
                 return action
 
+        if (spick >= 1 and furnace == 0 and stone_durability is not None
+                and stone_durability <= 35 and cobble >= 3):
+            if "stone_pickaxe" in craftable:
+                return craft_action(observation, "stone_pickaxe")
+            replacement = self._table_step(observation, counts, slots, craftable)
+            if replacement is not None:
+                return replacement
+
+        furnace_ready = furnace > 0 or getattr(self, "furnace_placed", False)
+
         # ===== 石器阶段 =====
         # 目标：cobblestone×3 → stone_pickaxe；再 cobblestone×8 → furnace
         # 关键：石头在地下，必须「向下挖」；且挖石头前要手持镐子。
-        if spick == 0 or furnace == 0:
+        if spick == 0 or not furnace_ready:
             need = 3 if spick == 0 else 8
             pick_name = self._best_pick(counts) or (
                 "wooden_pickaxe" if spick == 0 else "stone_pickaxe")
             want = "stone_pickaxe" if spick == 0 else "furnace"
             # v5c：石镐后、熔炉前先确保台子就绪（有界准备/回台），
             # 避免下井后 tables=0、planks<4、无木可捡的 37 次无效 seek wood。
+            if want in craftable:
+                return craft_action(observation, want)
+            target = self.alcove_table_pos or self.table_pos
+            has_materials = cobble >= need and (want == "furnace" or sticks >= 2)
+            if (has_materials and target is not None and tables == 0
+                    and target[1] - self._p(observation)[1] > 2):
+                return self._furnace_return_step(observation)
+            if (has_materials and target is not None and self.tbl_wait < 60
+                    and (self.alcove_table_pos is not None
+                         or (hit.get("traced_block_y") is not None
+                             and self._near_table(observation)))):
+                self.tbl_wait += 1
+                pos = self._p(observation)
+                if target[1] - pos[1] > 0.8 and self.tbl_wait > 8:
+                    return self._climb_out(observation)
+                yaw, distance = self._yaw_to_point(pos, target)
+                orientation = observation.get("orientation") or {}
+                aim = self.noop(observation)
+                if yaw is not None:
+                    delta = (yaw - float(orientation.get("yaw", 0)) + 180) % 360 - 180
+                    aim[4] = 12 + round(delta / 15)
+                pitch = math.degrees(math.atan2(pos[1] + 1.62 - target[1] - 0.65,
+                                               distance))
+                aim[3] = self.aim_pitch(observation, pitch)[3]
+                if distance > 2.5 and aim[4] == 12:
+                    aim[0] = 1
+                return aim
             if spick >= 1 and furnace == 0:
                 action = self._furnace_table_step(observation, counts, slots, craftable)
                 if action is not None:
                     return action
             if cobble >= need:
+                if want == "furnace" and furnace >= 1 and not self._near_furnace(observation):
+                    furnace_slot = slots.get("furnace")
+                    if furnace_slot is not None and self.furnace_fail < 6:
+                        return self._send_furnace_place(observation, furnace_slot)
                 if want in craftable:
                     return craft_action(observation, want)
                 # P1-02：缺木棍时先用合法配方补木板/棍（只做一个合法步）。
@@ -1455,6 +1791,10 @@ class Agent:
         # ===== 铁器阶段 =====
         raw_iron = counts.get("iron_ore", 0)
         ingots = counts.get("iron_ingot", 0)
+        furnace_action = self._iron_furnace_step(
+            observation, counts, slots, craftable)
+        if furnace_action is not None:
+            return furnace_action
         if raw_iron + ingots < 3:
             # Smelt any ore that is currently legal before mining more. If the
             # furnace/fuel is not ready, continue mining rather than issuing an
@@ -1469,6 +1809,25 @@ class Agent:
                hit.get("block_distance") is not None and hit["block_distance"] <= REACH:
                 action, _ = self.seek_and_break(observation, IRON_BLOCKS, "iron_ore", explore=True)
                 return action
+            if self.furnace_placed and self.furnace_pos is not None:
+                # Work outward from the furnace level. Keep the floor intact so
+                # a newly found vein still has a walkable route back to smelting.
+                self.iron_search_steps += 1
+                phase = (self.iron_search_steps - 1) % 104
+                if phase < 8:
+                    action = self.aim_pitch(observation, 0)
+                    action[4] = 15
+                    return action
+                pitch = 0 if phase < 48 else 30
+                if phase >= 88:
+                    return self.walk(observation, jump=True)
+                if abs(float((observation.get("orientation") or {}).get("pitch", 0)) - pitch) > 7.5:
+                    return self.aim_pitch(observation, pitch)
+                if (self._solid_mine_target(hit)
+                        and hit.get("traced_block_y") is not None
+                        and hit["traced_block_y"] >= math.floor(self._p(observation)[1])):
+                    return self.attack(observation)
+                return self.walk(observation)
             return self.dig_down(observation)
 
         if ingots < 3:
@@ -1479,7 +1838,15 @@ class Agent:
         if counts.get("iron_pickaxe", 0) < 1:
             if "iron_pickaxe" in craftable:
                 return craft_action(observation, "iron_pickaxe")
-            return self.noop(observation)
+            if counts.get("stick", 0) < 2:
+                action = self._material_step(observation, counts, craftable,
+                                             want_sticks=True)
+                if action is not None:
+                    return action
+            action = self._table_step(observation, counts, slots, craftable)
+            if action is not None:
+                return action
+            return self.walk_policy(observation)
 
         self.log("IRON PICKAXE!")
         return self.noop(observation)

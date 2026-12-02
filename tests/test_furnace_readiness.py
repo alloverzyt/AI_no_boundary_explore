@@ -59,6 +59,90 @@ class FurnaceReadinessTests(unittest.TestCase):
         self.agent.reset([])
         self.agent.spare_table = True
 
+    def test_pillar_waits_for_height_then_confirms_landing(self):
+        def frame(y, dirt):
+            inventory = [row("wooden_pickaxe", 1, 0, True)]
+            if dirt:
+                inventory.append(row("dirt", dirt, 4))
+            return obs(inventory=inventory, position=(0.5, y, 0.5), pitch=90,
+                       traced=(0, 64 if dirt else 65, 0), block="dirt", distance=2)
+
+        jump = self.agent._climb_out(frame(65, 1))
+        self.assertEqual((jump[2], jump[5]), (1, 0))
+        self.assertEqual(self.agent.act(frame(65.75, 1))[5], 0)
+        place = self.agent.act(frame(66.001, 1))
+        self.assertEqual((place[2], place[3], place[5], place[7]), (0, 12, 6, 4))
+        self.assertEqual(self.agent.act(frame(66.252, 0))[5], 0)
+        self.assertIsNotNone(self.agent.pillar)
+        self.agent.act(frame(66.0, 0))
+        self.assertIsNone(self.agent.pillar)
+        self.assertEqual(self.agent.pillar_failures, 0)
+
+    def test_alcove_clears_wall_and_places_on_adjacent_floor(self):
+        inventory = [row("stone_pickaxe", 1, 0, True), row("crafting_table", 1, 4)]
+        wall = obs(inventory=inventory, position=(0.5, 64, 0.5), pitch=45,
+                   block="stone", distance=1, traced=(0, 64, 1))
+        for _ in range(35):
+            self.assertEqual(self.agent._table_alcove_step(wall, 4)[5], 3)
+        exposed = obs(inventory=inventory, position=(0.5, 64, 0.5), pitch=60,
+                      block="stone", distance=2, traced=(0, 63, 1))
+        place = self.agent._table_alcove_step(exposed, 4)
+        self.assertEqual((place[5], place[7]), (6, 4))
+        self.assertTrue(self.agent.table_pending)
+        feedback = {"action": place, "inventory_delta": {"crafting_table": -1}}
+        mined = [inventory[0], row("cobblestone", 8, 2)]
+        looking_down = obs(inventory=mined, position=(0.5, 64, 0.5), pitch=90,
+                           block="stone", distance=1.6, traced=(0, 63, 0),
+                           last_action=feedback)
+        aim = self.agent.act(looking_down)
+        self.assertEqual(self.agent.alcove_table_pos, (0, 64, 1))
+        self.assertLess(aim[3], 12)
+        ready = dict(looking_down, craftable=["furnace"], last_action=None)
+        self.assertEqual(self.agent.act(ready)[5:7], [4, CRAFT_ITEMS.index("furnace")])
+
+    def test_alcove_missed_ray_changes_pitch_and_heading_without_waiting(self):
+        self.agent.reset(["wooden_pickaxe", "cobblestone", "stone_pickaxe", "furnace"])
+        inventory = [row("stone_pickaxe", 1, 0, True), row("crafting_table", 1, 4)]
+        frame = obs(inventory=inventory, position=(0.5, 64, 0.5), pitch=60,
+                    block="stone", distance=1, traced=(0, 65, 1))
+        for _ in range(8):
+            self.assertNotEqual(self.agent._table_alcove_step(frame, 4), frame["noop_action"])
+        self.assertNotEqual(self.agent._table_alcove_step(frame, 4)[4], 12)
+
+    def test_partial_iron_batch_can_prepare_underground_furnace(self):
+        self.agent.table_pos = (0, 70, 0)
+        inventory = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 4),
+                     row("iron_ore", 2, 5), row("iron_ingot", 1, 6)]
+        wall = obs(inventory=inventory, position=(0.5, 64, 0.5), pitch=45,
+                   block="stone", distance=1, traced=(0, 64, 1))
+        self.assertEqual(self.agent.act(wall)[5], 3)
+        floor = obs(inventory=inventory, position=(0.5, 64, 0.5), pitch=60,
+                    block="stone", distance=2, traced=(0, 63, 1))
+        self.assertEqual(self.agent.act(floor)[5:8], [6, 0, 4])
+        self.assertTrue(self.agent.furnace_pending)
+        self.assertFalse(self.agent.table_pending)
+
+    def test_iron_search_near_furnace_leaves_floor_intact(self):
+        self.agent.furnace_placed = True
+        self.agent.furnace_pos = (1, 64, 0)
+        self.agent.iron_search_steps = 48
+        inventory = [row("stone_pickaxe", 1, 0, True), row("iron_ingot", 2, 4)]
+        floor = obs(inventory=inventory, position=(0.5, 64, 0.5), pitch=30,
+                    block="stone", distance=2, traced=(0, 63, 1))
+        self.assertNotEqual(self.agent.act(floor)[5], 3)
+        floor["crosshair_hit"]["traced_block_y"] = 64
+        self.assertEqual(self.agent.act(floor)[5], 3)
+
+    def test_furnace_wood_search_budget_does_not_restart(self):
+        inventory = [row("stone_pickaxe", 1, 0, True)]
+        frame = obs(inventory=inventory, position=(0.5, 64, 0.5))
+        counts, slots, _ = self.agent.inv(frame)
+        self.agent.furnace_prep_steps = policy.FURNACE_PREP_LIMIT - 1
+        self.assertIsNotNone(self.agent._furnace_table_step(frame, counts, slots, []))
+        for _ in range(3):
+            self.assertIsNone(self.agent._furnace_table_step(frame, counts, slots, []))
+        self.assertEqual(self.agent.furnace_prep_steps, policy.FURNACE_PREP_LIMIT)
+
     # T1: 石镐瞬间，planks=3 + log=1，craftable 有 planks -> 先补板（再做台），
     # 不得直接 dig_down（旧输出会是 pitch=90 的 aim/dig）。
     def test_t1_stone_pick_crafts_planks_before_descending(self):

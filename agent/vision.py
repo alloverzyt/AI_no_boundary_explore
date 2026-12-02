@@ -123,6 +123,87 @@ def tree_offset_rgb(obs, min_pixels=40):
 MODE = "rgb"
 
 
+def center_wood_is_log2(obs):
+    """准星已命中 wood 时，采样画面正中央 20x20 像素判断是否为不可合木板的 log2（深色橡木/金合欢）。
+
+    标准 Minecraft 1.11.2 原版材质均值：
+      - dark_oak (log2): RGB=(52,41,23), lum=39, R/G=1.28（暗褐）
+      - acacia   (log2): RGB=(106,99,89), lum=98, R-B=16（冷灰）
+      - oak      (log):  RGB=(102,81,50), lum=78, R-B=52（暖棕）
+      - birch    (log):  RGB=(207,206,201), lum=205（亮白）
+      - spruce   (log):  RGB=(46,29,12), lum=29, R/G=1.59（深红棕）
+    """
+    if Image is None:
+        return False
+    b64 = (obs or {}).get("image_jpeg_base64") or ""
+    if not b64:
+        return False
+    try:
+        im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+    except Exception:
+        return False
+    W, H = im.size
+    px = im.load()
+    cx, cy = W // 2, H // 2
+    rs = gs = bs = n = 0
+    for x in range(max(0, cx - 10), min(W, cx + 10), 2):
+        for y in range(max(0, cy - 10), min(H, cy + 10), 2):
+            r, g, b = px[x, y]
+            rs += r; gs += g; bs += b; n += 1
+    if n == 0:
+        return False
+    r, g, b = rs / n, gs / n, bs / n
+    lum = (r + g + b) / 3.0
+    # 亮白白桦树干 -> 确定是普通 log
+    if lum >= 140.0:
+        return False
+    # 仅用光照不变色度比秒拒冷灰金合欢 acacia (R/B ≈ 1.18, 中等亮度低色差)；
+    # 森林阴影下普通橡木绝对亮度会衰减到 40~55，绝不按低亮度误拒橡木/云杉！
+    if 65.0 <= lum < 140.0 and (r / max(b, 1.0)) < 1.28 and (r - b) < 22.0:
+        return True
+    return False
+
+
+def birch_offset(obs, min_run=4):
+    """检测画面中部的竖直白桦树干（高亮度低饱和乳白竖条，排除偏蓝天空），返回水平偏移 [-1, +1]。"""
+    if Image is None:
+        return None
+    b64 = (obs or {}).get("image_jpeg_base64") or ""
+    if not b64:
+        return None
+    try:
+        im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+    except Exception:
+        return None
+    W, H = im.size
+    px = im.load()
+    y0, y1 = int(H * 0.22), int(H * 0.72)
+    stride = 4
+    best_x = None
+    best_score = 0
+    for x in range(0, W, stride):
+        top_r, top_g, top_b = px[x, y0]
+        if top_b >= 165 and top_b - top_r >= 15:
+            continue
+        run = best_run = white_cnt = 0
+        for y in range(y0, y1, stride):
+            r, g, b = px[x, y]
+            hi, lo = max(r, g, b), min(r, g, b)
+            if 175 <= lo and hi <= 250 and (hi - lo) <= 24 and (b - r) <= 10:
+                run += 1
+                white_cnt += 1
+                if run > best_run:
+                    best_run = run
+            else:
+                run = 0
+        if best_run >= min_run and white_cnt > best_score:
+            best_score = white_cnt
+            best_x = x
+    if best_x is None:
+        return None
+    return (best_x - W / 2.0) / (W / 2.0)
+
+
 def detect_offset(obs):
     """统一入口，供 agent 调用。"""
     return tree_offset_rgb(obs) if MODE == "rgb" else tree_offset(obs)

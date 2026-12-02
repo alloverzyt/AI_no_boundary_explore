@@ -367,6 +367,5 @@ class StoneProgressionTests(unittest.TestCase):
         self.assertEqual(self.agent.dig_walk_stall, 0)
         self.assertEqual(self.agent.dig_walk_turns, 0)
 
-
 if __name__ == "__main__":
     unittest.main()

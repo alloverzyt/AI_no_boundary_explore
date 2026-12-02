@@ -157,7 +157,35 @@ class PracticeValidationTests(unittest.TestCase):
                      "invalid_actions": 0, "execution_seconds": 900.0})]))
         self.assertTrue(self.validate())
 
-    def test_valid_single_episode_passes(self):
+    def test_stone_stage_requires_all_four_official_goals(self):
+        goals = ["wooden_pickaxe", "cobblestone", "stone_pickaxe", "furnace"]
+        stone = episode(
+            scenario={"id": "stone-tools", "mode": "tutorial", "goals": goals},
+            termination="tutorial_goals",
+            objectives=[{"id": goal, "completed": True} for goal in goals])
+        self.write_result(result_document([stone]))
+        self.assertEqual(validate_practice.validate_directory(self.output, "stone-tools"), [])
+
+    def test_iron_stage_requires_iron_pickaxe_termination(self):
+        goals = ["log", "planks", "stick", "crafting_table", "wooden_pickaxe",
+                 "cobblestone", "stone_pickaxe", "furnace", "iron_ore",
+                 "iron_ingot", "iron_pickaxe"]
+        iron = episode(
+            scenario={"id": "iron-age", "mode": "full", "goals": goals},
+            termination="iron_pickaxe",
+            objectives=[{"id": goal, "completed": True} for goal in goals])
+        self.write_result(result_document([iron]))
+        self.assertEqual(validate_practice.validate_directory(self.output, "iron-age"), [])
+
+    def test_stage_validator_rejects_incomplete_stone_objectives(self):
+        goals = ["wooden_pickaxe", "cobblestone", "stone_pickaxe", "furnace"]
+        stone = episode(
+            scenario={"id": "stone-tools", "mode": "tutorial", "goals": goals},
+            termination="tutorial_goals",
+            objectives=[{"id": goal, "completed": goal != "furnace"} for goal in goals])
+        self.write_result(result_document([stone]))
+        self.assertTrue(validate_practice.validate_directory(self.output, "stone-tools"))
+
         self.write_result(result_document([episode()]))
         self.assertEqual(self.validate(), [])
         result = self.run_cli()

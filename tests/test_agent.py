@@ -44,6 +44,13 @@ class AgentTests(unittest.TestCase):
     def test_crafts_planks_without_visual_cooldown(self):
         self.assertCraft(self.agent.act(observation([("log", 1)], ["planks"])), "planks")
 
+    def test_unusable_logs_trigger_relocation_until_planks_become_available(self):
+        logs = [("log2", 8)]
+        self.assertEqual(self.agent.act(observation(logs))[4], 18)
+        self.assertGreater(self.agent.wood_relocate_steps, 0)
+        self.assertCraft(self.agent.act(observation(logs, ["planks"])), "planks")
+        self.assertEqual(self.agent.wood_relocate_steps, 0)
+
     def test_completed_goal_waits_even_with_tree_in_reach(self):
         self.agent.reset(["log"])
         obs = observation([("log", 1)], block="wood", distance=2)
@@ -58,6 +65,38 @@ class AgentTests(unittest.TestCase):
     def test_places_table_before_gathering(self):
         action = self.agent.act(observation([("crafting_table", 1)], block="dirt", distance=2))
         self.assertEqual((action[5], action[7]), (6, 0))
+
+    def test_wood_table_avoids_raised_support(self):
+        self.agent.reset(["wooden_pickaxe", "cobblestone", "stone_pickaxe", "furnace"])
+        frame = observation([("crafting_table", 1)], block="dirt", distance=0.72)
+        frame["orientation"]["pitch"] = 60
+        frame["crosshair_hit"].update(traced_block_x=0, traced_block_y=64, traced_block_z=1)
+        action = self.agent.act(frame)
+        self.assertEqual((action[4], action[5]), (15, 0))
+        frame["crosshair_hit"]["traced_block_y"] = 63
+        self.assertEqual(self.agent.act(frame)[5], 6)
+
+    def test_unusable_wood_table_is_broken_and_recovered(self):
+        self.agent.table_placed = True
+        self.agent.tbl_wait = 12
+        supplies = [("planks", 6), ("stick", 4)]
+        frame = observation(supplies, ["crafting_table"], "crafting_table", 0.6)
+        frame["crosshair_hit"].update(traced_block_x=0, traced_block_y=65, traced_block_z=1)
+        for _ in range(65):
+            self.assertEqual(self.agent.act(frame)[5], 3)
+        clear = observation(supplies)
+        clear["orientation"]["yaw"] = -15
+        self.assertEqual(self.agent.act(clear)[0], 1)
+        recovered = observation(supplies + [("crafting_table", 1)])
+        self.assertEqual(self.agent.act(recovered)[5], 0)
+        self.assertFalse(self.agent.table_placed)
+        self.assertIsNone(self.agent.table_reclaim_target)
+
+    def test_wooden_pickaxe_interrupts_table_recovery_when_available(self):
+        self.agent.table_reclaim_target = (0, 65, 1)
+        self.agent.relocate = 6
+        frame = observation([("planks", 6), ("stick", 4)], ["wooden_pickaxe"])
+        self.assertCraft(self.agent.act(frame), "wooden_pickaxe")
 
     def test_equips_pickaxe_before_navigation(self):
         self.agent.spare_table = True
@@ -216,6 +255,100 @@ class AgentTests(unittest.TestCase):
         ], block="stone", distance=2)
         action = self.agent.act(obs)
         self.assertEqual(action[5], 3)  # 3=attack；出错时是 5=equip
+    def test_iron_phase_places_furnace_before_waiting_for_smelt(self):
+        obs = observation(
+            [("wooden_pickaxe", 1), ("stone_pickaxe", 1),
+             ("furnace", 1), ("iron_ore", 3)], [], block="stone", distance=2)
+        obs["inventory"][1]["equipped"] = True
+        action = self.agent.act(obs)
+        self.assertEqual((action[5], action[7]), (6, 2))
+        self.assertTrue(self.agent.furnace_pending)
+
+    def test_iron_phase_keeps_legal_smelt_request_ahead_of_placement(self):
+        obs = observation(
+            [("stone_pickaxe", 1), ("furnace", 1), ("iron_ore", 3)],
+            ["iron_ingot"])
+        action = self.agent.act(obs)
+        self.assertCraft(action, "iron_ingot")
+
+    def test_iron_furnace_progresses_from_place_confirmation_to_smelt(self):
+        first = observation(
+            [("stone_pickaxe", 1), ("furnace", 1), ("iron_ore", 3)],
+            [], block="stone", distance=2)
+        place = self.agent.act(first)
+        self.assertEqual(place[5], 6)
+
+        confirmed = observation(
+            [("stone_pickaxe", 1), ("iron_ore", 3), ("coal", 1)],
+            [], block="furnace", distance=2)
+        confirmed["last_action"] = {
+            "action": place,
+            "inventory_delta": {"furnace": -1},
+        }
+        waiting = self.agent.act(confirmed)
+        self.assertNotEqual(waiting[5], 6)
+
+        ready = observation(
+            [("stone_pickaxe", 1), ("iron_ore", 3), ("coal", 1)],
+            ["iron_ingot"], block="furnace", distance=2)
+        smelt = self.agent.act(ready)
+        self.assertCraft(smelt, "iron_ingot")
+
+        obs = observation(
+            [("stone_pickaxe", 1), ("furnace", 1),
+             ("iron_ore", 2), ("iron_ingot", 1)],
+            ["iron_ingot"])
+        action = self.agent.act(obs)
+        self.assertCraft(action, "iron_ingot")
+
+    def test_low_durability_stone_pick_is_replaced_before_furnace_mining(self):
+        inventory = [
+            row("stone_pickaxe", 1, 0, True),
+            row("cobblestone", 3, 1),
+        ]
+        inventory[0]["cur_durability"] = 20
+        inventory[0]["max_durability"] = 131
+        obs = observation(inventory=inventory, craftable=["stone_pickaxe"])
+        action = self.agent.act(obs)
+        self.assertCraft(action, "stone_pickaxe")
+
+        obs = observation(
+            [("stone_pickaxe", 1), ("furnace", 1),
+             ("iron_ore", 2), ("iron_ingot", 1)],
+            ["iron_ingot"])
+        action = self.agent.act(obs)
+        self.assertCraft(action, "iron_ingot")
+
+    def test_iron_phase_recovers_sticks_before_waiting_for_iron_pickaxe(self):
+        obs = observation(
+            [("stone_pickaxe", 1), ("furnace", 1),
+             ("iron_ingot", 3), ("planks", 2)],
+            ["stick"])
+        action = self.agent.act(obs)
+        self.assertCraft(action, "stick")
+
+    def test_iron_pickaxe_is_crafted_when_recipe_becomes_legal(self):
+        obs = observation(
+            [("stone_pickaxe", 1), ("furnace", 1),
+             ("iron_ingot", 3), ("stick", 2)],
+            ["iron_pickaxe"])
+        action = self.agent.act(obs)
+        self.assertCraft(action, "iron_pickaxe")
+
+    def test_reset_clears_furnace_state(self):
+        self.agent.furnace_pending = True
+        self.agent.furnace_pending_slot = 4
+        self.agent.furnace_fail = 3
+        self.agent.furnace_pos = (1, 64, 2)
+        self.agent.furnace_placed = True
+        self.agent.fuel_search_steps = 20
+        self.agent.reset(["iron_pickaxe"])
+        self.assertFalse(self.agent.furnace_pending)
+        self.assertIsNone(self.agent.furnace_pending_slot)
+        self.assertEqual(self.agent.furnace_fail, 0)
+        self.assertIsNone(self.agent.furnace_pos)
+        self.assertFalse(self.agent.furnace_placed)
+        self.assertEqual(self.agent.fuel_search_steps, 0)
 
 
 if __name__ == "__main__":

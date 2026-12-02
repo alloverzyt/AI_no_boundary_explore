@@ -66,6 +66,38 @@ class AgentTests(unittest.TestCase):
         action = self.agent.act(observation([("crafting_table", 1)], block="dirt", distance=2))
         self.assertEqual((action[5], action[7]), (6, 0))
 
+    def test_wood_table_avoids_raised_support(self):
+        self.agent.reset(["wooden_pickaxe", "cobblestone", "stone_pickaxe", "furnace"])
+        frame = observation([("crafting_table", 1)], block="dirt", distance=0.72)
+        frame["orientation"]["pitch"] = 60
+        frame["crosshair_hit"].update(traced_block_x=0, traced_block_y=64, traced_block_z=1)
+        action = self.agent.act(frame)
+        self.assertEqual((action[4], action[5]), (15, 0))
+        frame["crosshair_hit"]["traced_block_y"] = 63
+        self.assertEqual(self.agent.act(frame)[5], 6)
+
+    def test_unusable_wood_table_is_broken_and_recovered(self):
+        self.agent.table_placed = True
+        self.agent.tbl_wait = 12
+        supplies = [("planks", 6), ("stick", 4)]
+        frame = observation(supplies, ["crafting_table"], "crafting_table", 0.6)
+        frame["crosshair_hit"].update(traced_block_x=0, traced_block_y=65, traced_block_z=1)
+        for _ in range(65):
+            self.assertEqual(self.agent.act(frame)[5], 3)
+        clear = observation(supplies)
+        clear["orientation"]["yaw"] = -15
+        self.assertEqual(self.agent.act(clear)[0], 1)
+        recovered = observation(supplies + [("crafting_table", 1)])
+        self.assertEqual(self.agent.act(recovered)[5], 0)
+        self.assertFalse(self.agent.table_placed)
+        self.assertIsNone(self.agent.table_reclaim_target)
+
+    def test_wooden_pickaxe_interrupts_table_recovery_when_available(self):
+        self.agent.table_reclaim_target = (0, 65, 1)
+        self.agent.relocate = 6
+        frame = observation([("planks", 6), ("stick", 4)], ["wooden_pickaxe"])
+        self.assertCraft(self.agent.act(frame), "wooden_pickaxe")
+
     def test_equips_pickaxe_before_navigation(self):
         self.agent.spare_table = True
         action = self.agent.act(observation([("wooden_pickaxe", 1)]))

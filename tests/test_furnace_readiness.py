@@ -100,6 +100,15 @@ class FurnaceReadinessTests(unittest.TestCase):
         ready = dict(looking_down, craftable=["furnace"], last_action=None)
         self.assertEqual(self.agent.act(ready)[5:7], [4, CRAFT_ITEMS.index("furnace")])
 
+    def test_alcove_missed_ray_changes_pitch_and_heading_without_waiting(self):
+        self.agent.reset(["wooden_pickaxe", "cobblestone", "stone_pickaxe", "furnace"])
+        inventory = [row("stone_pickaxe", 1, 0, True), row("crafting_table", 1, 4)]
+        frame = obs(inventory=inventory, position=(0.5, 64, 0.5), pitch=60,
+                    block="stone", distance=1, traced=(0, 65, 1))
+        for _ in range(8):
+            self.assertNotEqual(self.agent._table_alcove_step(frame, 4), frame["noop_action"])
+        self.assertNotEqual(self.agent._table_alcove_step(frame, 4)[4], 12)
+
     def test_partial_iron_batch_can_prepare_underground_furnace(self):
         self.agent.table_pos = (0, 70, 0)
         inventory = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 4),

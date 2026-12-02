@@ -83,6 +83,7 @@ class Agent:
 
     def reset(self, goal):
         self.goals = list(goal or [])
+        self.fast_stone = set(self.goals) == {"wooden_pickaxe", "cobblestone", "stone_pickaxe", "furnace"}
         self.ticks = 0
         self.scan = 0
         self.history = []
@@ -90,6 +91,9 @@ class Agent:
         self.hit_count = 0
         self.table_placed = False
         self.table_pos = None
+        self.table_reclaim_steps = 0
+        self.table_reclaim_target = None
+        self.table_reclaim_hits = 0
         self.plan = None
         self.plan_ttl = 0
         self.plan_used = 0
@@ -151,6 +155,8 @@ class Agent:
         self.wood_key = None
         self.wood_hits = 0
         self.wood_relocate_steps = 0
+        self.wood_search_anchor = None
+        self.wood_search_stall = 0
         self.next_log2_relocation = 8
         self.pickup_steps = 0
         self._pickup_base_log = 0
@@ -161,6 +167,7 @@ class Agent:
         self.dig_walk_last = None
         self.dig_walk_stall = 0
         self.dig_walk_turns = 0
+        self.shallow_mine = None
         self.furnace_prep_steps = 0
         self.furnace_return_steps = 0
         self.furnace_return_last = None
@@ -168,6 +175,7 @@ class Agent:
         self.pillar_failures = 0
         self.alcove = None
         self.alcove_steps = 0
+        self.alcove_probe_misses = 0
         self.alcove_table_pos = None
         self.pending_alcove_floor = None
         self.furnace_pending = False
@@ -601,6 +609,53 @@ class Agent:
                 return self.turn(obs, amount=step_count)
         return self.walk(obs, forward=1)
 
+    def _reclaim_wood_table(self, obs, tables):
+        """Recover the placed table with normal block breaking and pickup."""
+        if tables:
+            self.table_reclaim_target = None
+            self.table_placed = False
+            self.table_pos = None
+            self.place_walk = 0
+            self.relocate = 8
+            self.log("wood table: recovered, moving to new support")
+            return self.walk(obs, forward=2)
+        if self.table_reclaim_target is None:
+            target = self.table_pos
+            if target is None or math.dist(self._p(obs), target) > 5:
+                return None
+            self.table_reclaim_target = target
+            self.table_reclaim_steps = 130
+            self.table_reclaim_hits = 0
+        target = self.table_reclaim_target
+        self.table_reclaim_steps -= 1
+        if self.table_reclaim_steps <= 0:
+            self.table_reclaim_target = None
+            self.table_placed = False
+            self.table_pos = None
+            self.tbl_wait = 0
+            return None
+        pos = self._p(obs)
+        hit = self.hit(obs)
+        distance = hit.get("block_distance")
+        if (hit.get("block_name") == "crafting_table" and self._block_key(hit) == target
+                and distance is not None and distance <= REACH):
+            self.table_reclaim_hits += 1
+            return self.attack(obs)
+        desired, horizontal = self._yaw_to_point(pos, target)
+        orientation = obs.get("orientation") or {}
+        if desired is not None:
+            delta = (desired - float(orientation.get("yaw", 0)) + 180) % 360 - 180
+            if abs(delta) > 7.5:
+                return self.turn(obs, amount=round(delta / 15))
+        if self.table_reclaim_hits < 30:
+            pitch = math.degrees(math.atan2(pos[1] + 1.62 - (target[1] + 0.5), horizontal))
+            aim = self.aim_pitch(obs, pitch)
+            if aim[3] != 12:
+                return aim
+        # After the block disappears, approach its drop rather than abandoning it.
+        return self.walk(obs, forward=int(horizontal > 0.35),
+                         jump=target[1] - pos[1] > 0.65)
+
     # ------------------------------------------------------------ 工作台自测距
     def _track_table(self, obs):
         """记录工作台坐标：准星命中 crafting_table 时抓取方块坐标。
@@ -1010,12 +1065,14 @@ class Agent:
         if self.alcove is None or self.alcove[0] != cell:
             self.alcove = (cell, round(yaw / 90) % 4)
             self.alcove_steps = 0
+            self.alcove_probe_misses = 0
         cell, heading = self.alcove
         self.alcove_steps += 1
-        if self.alcove_steps > 100:
+        if self.alcove_steps > 100 or (self.fast_stone and self.alcove_probe_misses >= 8):
             heading = (heading + 1) % 4
             self.alcove = (cell, heading)
             self.alcove_steps = 1
+            self.alcove_probe_misses = 0
         dx, dz = ((0, 1), (-1, 0), (0, -1), (1, 0))[heading]
         tx, ty, tz = cell[0] + dx, cell[1], cell[2] + dz
         desired, distance = self._yaw_to_point((x, y, z), (tx, ty, tz))
@@ -1034,10 +1091,21 @@ class Agent:
             pick = self._best_pick(counts)
             if pick and not equipped.get(pick):
                 return slot_action(obs, "equip", slots[pick])
+            self.alcove_probe_misses = 0
             return self.attack(obs)
-        height = 0.15 if self.alcove_steps % 12 < 6 else 0.55
+        if not self.fast_stone:
+            height = 0.15 if self.alcove_steps % 12 < 6 else 0.55
+            pitch = math.degrees(math.atan2(y + 1.62 - (ty + height), distance))
+            return self.aim_pitch(obs, pitch)
+        heights = (0.15, 0.55, -0.2, 0.85)
+        height = heights[self.alcove_probe_misses % len(heights)]
+        self.alcove_probe_misses += 1
         pitch = math.degrees(math.atan2(y + 1.62 - (ty + height), distance))
-        return self.aim_pitch(obs, pitch)
+        action = self.aim_pitch(obs, pitch)
+        if action[3] == 12:
+            # Quantization can send distinct probe angles to the same bin.
+            action[3] = 11 if pitch >= 60 else 13
+        return action
 
     def _furnace_return_step(self, obs):
         """深井无台无料：有界回台/向上兜底。"""
@@ -1473,6 +1541,202 @@ class Agent:
             return self.walk(obs, forward=1, jump=True)
         return self.walk(obs, forward=1)            # 脚下没方块就挪一步
 
+    def _shallow_turn(self, state):
+        state["heading"] = (state["heading"] + 1) % 4
+        state["leg"] = 0
+        state["target"] = None
+        state["blocked"] += 1
+
+    def _shallow_square_step(self, obs, cobble, need):
+        """Mine a two-block-high corridor about five blocks below the entrance."""
+        position = self._p(obs)
+        x, y, z = position
+        cell = (math.floor(x), math.floor(z))
+        view = obs.get("orientation") or {}
+        pitch, yaw = float(view.get("pitch", 0)), float(view.get("yaw", 0))
+        hit = self.hit(obs)
+        name = hit.get("block_name") or ""
+        distance = hit.get("block_distance")
+        traced = self._block_key(hit)
+        unsafe = _is_any(name, LIQUID_BLOCKS + UNBREAKABLE_BLOCKS)
+        state = self.shallow_mine
+        if state is None:
+            if cobble >= need:
+                return None
+            state = self.shallow_mine = {
+                "surface": math.floor(y + 0.05), "floor": None, "route": [cell],
+                "heading": round(yaw / 90) % 4, "leg": 0, "target": None,
+                "phase": "head", "frames": 0, "target_frames": 0,
+                "ore": cobble, "last_progress": 0, "blocked": 0, "climb_frames": 0,
+                "ceiling_checked": False, "returning": False,
+            }
+        state["frames"] += 1
+        if cobble > state["ore"]:
+            state["ore"] = cobble
+            state["last_progress"] = state["frames"]
+            state["blocked"] = 0
+        if not state["returning"] and (
+            cobble >= need or state["blocked"] >= 5
+            or state["frames"] - state["last_progress"] > 420 or state["frames"] >= 1100
+        ):
+            state["returning"] = True
+            state["last_progress"] = state["frames"]
+            state["target_frames"] = 0
+        if state["frames"] >= 1400:
+            self.shallow_mine = None
+            return self._furnace_return_step(obs) if y < state["surface"] - 0.6 else self.walk_policy(obs)
+
+        floor = state["floor"]
+        if floor is None and not state["returning"]:
+            if y > state["surface"] - 4.95:
+                if pitch < 83:
+                    return self.aim_pitch(obs, 90)
+                if unsafe:
+                    if y >= state["surface"] - 0.1:
+                        state["target_frames"] += 1
+                        if state["target_frames"] % 7 == 1:
+                            return self.turn(obs, amount=6)
+                        state["route"][0] = cell
+                        return self.walk(obs)
+                    state["floor"] = math.floor(y + 0.05)
+                    return self.aim_pitch(obs, 0)
+                # Only break the confirmed supporting block in the shaft.
+                if (self._solid_mine_target(hit)
+                        and traced == (cell[0], math.floor(y + 0.05) - 1, cell[1])):
+                    return self.attack(obs)
+                return self.noop(obs)
+            # Use the intended floor even if falling blocks let us overshoot it.
+            floor = state["floor"] = state["surface"] - 5
+            state["route"] = [cell]
+
+        # Once the current batch is ready, backtrack through confirmed cells.
+        if state["returning"] and len(state["route"]) > 1 and (floor is None or y >= floor - 0.6):
+            route = state["route"]
+            if cell == route[-2]:
+                route.pop()
+                state["last_progress"] = state["frames"]
+                return self.noop(obs)
+            if state["frames"] - state["last_progress"] <= 80:
+                return self._shallow_walk_to_cell(obs, route[-2])
+            # A blocked breadcrumb can be avoided by climbing from here.
+            state["route"] = [cell]
+        climb_y = state["surface"] if state["returning"] else floor
+        if climb_y is not None and y < climb_y - 0.6:
+            if y < climb_y - 0.9 and abs(y - round(y)) > 0.09 and self.pillar is None:
+                return self.noop(obs)  # Wait for a settled foot position.
+            state["climb_frames"] += 1
+            if state["climb_frames"] > 120:
+                self.shallow_mine = None
+                return self._furnace_return_step(obs)
+            if self.pillar is None and not state["ceiling_checked"]:
+                # The player can straddle a cell boundary, so a vertical ray
+                # alone can miss an overhang that intersects the player's head.
+                if self.pillar_failures:
+                    if pitch > -50 or pitch < -70:
+                        return self.aim_pitch(obs, -60)
+                    if (self._solid_mine_target(hit) and traced is not None
+                            and traced[1] >= math.floor(y + 0.05) + 2
+                            and distance <= 2):
+                        return self.attack(obs)
+                    if state["climb_frames"] % 4 != 0:
+                        return self.turn(obs, amount=6)
+                    self.pillar_failures = 0
+                    state["ceiling_checked"] = True
+                    return self.aim_pitch(obs, 90)
+                if pitch > -83:
+                    return self.aim_pitch(obs, -90)
+                if unsafe:
+                    state["returning"] = True
+                    return self.noop(obs)
+                if (self._solid_mine_target(hit)
+                        and traced == (cell[0], math.floor(y + 0.05) + 2, cell[1])):
+                    return self.attack(obs)
+                state["ceiling_checked"] = True
+            action = self._climb_out(obs)
+            if self.pillar is not None:
+                state["ceiling_checked"] = False
+            return action
+        state["climb_frames"] = 0
+        state["ceiling_checked"] = False
+        if state["returning"]:
+            if cobble < need and y >= state["surface"] - 0.5:
+                # Start a fresh square away from the exhausted shaft.
+                state["frames"] = max(state["frames"], 1100)
+                state["target_frames"] += 1
+                if state["target_frames"] <= 8:
+                    if state["target_frames"] == 1:
+                        return self.turn(obs, amount=6)
+                    if pitch > 10:
+                        return self.aim_pitch(obs, 0)
+                    return self.walk(obs)
+            self.shallow_mine = None
+            return None
+
+        if state["target"] is None:
+            dx, dz = ((0, 1), (-1, 0), (0, -1), (1, 0))[state["heading"]]
+            state["target"] = (cell[0] + dx, cell[1] + dz)
+            state["phase"] = "head"
+            state["target_frames"] = 0
+        target = state["target"]
+        state["target_frames"] += 1
+        if cell == target and state["phase"] == "move":
+            if math.hypot(x - target[0] - 0.5, z - target[1] - 0.5) <= 0.42:
+                state["route"].append(cell)
+                state["leg"] += 1
+                state["last_progress"] = state["frames"]
+                state["blocked"] = 0
+                state["target"] = None
+                if state["leg"] == 4:
+                    state["heading"] = (state["heading"] + 1) % 4
+                    state["leg"] = 0
+                return self.noop(obs)
+        if state["target_frames"] > 155 or unsafe:
+            self._shallow_turn(state)
+            return self.turn(obs, amount=6)
+        if state["phase"] == "move":
+            return self._shallow_walk_to_cell(obs, target)
+
+        tx, tz = target
+        desired, horizontal = self._yaw_to_point(position, (tx, floor, tz))
+        if desired is not None:
+            turn = round(((desired - yaw + 180) % 360 - 180) / 15)
+            if turn:
+                return self.turn(obs, amount=turn)
+        level = floor + (1 if state["phase"] == "head" else 0)
+        if state["phase"] == "support":
+            height = floor - 0.2
+        else:
+            height = level + 0.5
+        aim = math.degrees(math.atan2(y + 1.62 - height, horizontal))
+        if abs(pitch - aim) > 7.5:
+            return self.aim_pitch(obs, aim)
+        if traced == (tx, level, tz) and self._solid_mine_target(hit):
+            return self.attack(obs)  # Hold the ray until this cell is cleared.
+        if state["phase"] != "head" and traced == (tx, floor - 1, tz) and not unsafe:
+            state["phase"] = "move"
+            return self._shallow_walk_to_cell(obs, target)
+        if state["phase"] != "support" and (distance is None or distance >= horizontal):
+            state["phase"] = "feet" if state["phase"] == "head" else "support"
+            return self.noop(obs)
+        # Quantized pitch can hit the near edge of the wrong cell. Try a few
+        # distinct probe angles before giving this direction to the next leg.
+        if state["target_frames"] % 12 == 0:
+            self._shallow_turn(state)
+            return self.turn(obs, amount=6)
+        return self.aim_pitch(obs, aim + (15 if pitch < aim else -15))
+
+    def _shallow_walk_to_cell(self, obs, target):
+        """Center each actual step before scheduling another corridor block."""
+        pos = self._p(obs)
+        yaw = float((obs.get("orientation") or {}).get("yaw", 0))
+        desired, _ = self._yaw_to_point(pos, (target[0], pos[1], target[1]))
+        if desired is None:
+            return self.noop(obs)
+        turn = round(((desired - yaw + 180) % 360 - 180) / 15)
+        if turn:
+            return self.turn(obs, amount=turn)
+        return self.walk(obs)
+
     # ------------------------------------------------------------ 主循环
     def act(self, observation):
         self.ticks += 1
@@ -1549,6 +1813,13 @@ class Agent:
                     action = self._pickup_step(observation)
                     if action is not None:
                         return action
+            # Craft whenever the environment supports it, including during a reposition.
+            if "wooden_pickaxe" in craftable:
+                return craft_action(observation, "wooden_pickaxe")
+            if self.table_reclaim_target is not None:
+                action = self._reclaim_wood_table(observation, tables)
+                if action is not None:
+                    return action
             # 换位重放：工作台放下后环境没识别到 -> 先走开一段再放一个新的
             if getattr(self, "relocate", 0) > 0:
                 self.relocate -= 1
@@ -1568,6 +1839,18 @@ class Agent:
                 slot = slots.get("crafting_table")
                 if slot is None:
                     return self.noop(observation)
+                # Aim at a support one level below our feet so the table lands
+                # on our level. A table on top of a ledge can be visible but
+                # outside the crafting mask, even at less than one block away.
+                floor_y = math.floor(self._p(observation)[1] + 0.05)
+                support_y = hit.get("traced_block_y")
+                if self.fast_stone and support_y is not None and self.place_walk < 16:
+                    if support_y != floor_y - 1 or not self._solid_mine_target(hit):
+                        self.place_walk += 1
+                        pitch = float((observation.get("orientation") or {}).get("pitch", 0))
+                        if not 40 <= pitch <= 65:
+                            return self.aim_pitch(observation, 45)
+                        return self.turn(observation, amount=3)
                 if not hit.get("block_name") or hit.get("block_name") == "none_in_range":
                     cur_pitch = float((observation.get("orientation") or {}).get("pitch", 0.0))
                     if cur_pitch < 40:
@@ -1590,7 +1873,8 @@ class Agent:
             # 做工作台必须留够木镐的材料：
             # 实测 world-ym20nayz 里工作台放下了、nearby_tools 也真了 104 步，
             # 但因为只剩 2 个木板，craftable 里始终没有木镐。
-            if tables == 0 and planks >= 7 and sticks >= 2 and "crafting_table" in craftable:
+            if (not self.table_placed and tables == 0 and planks >= 7
+                    and sticks >= 2 and "crafting_table" in craftable):
                 return craft_action(observation, "crafting_table")
 
             if self.table_placed:
@@ -1600,6 +1884,16 @@ class Agent:
                 self.tbl_wait = getattr(self, "tbl_wait", 0) + 1
                 if self.tbl_wait <= 4:
                     return self.noop(observation)
+                if self.table_pos is not None and planks >= 3 and sticks >= 2:
+                    if self.tbl_wait <= 12:
+                        if self.table_pos[1] - self._p(observation)[1] >= 0.75:
+                            return self.walk(observation, jump=True)
+                        action = self.walk(observation, forward=0)
+                        action[1] = 1 if self.tbl_wait < 9 else 2
+                        return action
+                    action = self._reclaim_wood_table(observation, tables)
+                    if action is not None:
+                        return action
                 # 60 步还没解锁 -> 判定环境没识别到这张台子，换位置重放
                 if self.tbl_wait > 60:
                     self.table_placed = False
@@ -1618,7 +1912,20 @@ class Agent:
                     return self.turn(observation, amount=3)
                 return self.walk(observation, forward=1)
 
-            # 材料不够 -> 砍树（顺便把木板攒到 9）
+            # Detect a blocked approach even when visual steering preempts nav_step.
+            pos = self._p(observation)
+            if (self.wood_search_anchor is None
+                    or self._dist2(pos, self.wood_search_anchor) >= 0.8
+                    or _is_any(hit.get("block_name"), LOG_BLOCKS + OBSTACLES)):
+                self.wood_search_anchor = pos
+                self.wood_search_stall = 0
+            else:
+                self.wood_search_stall += 1
+            if self.wood_search_stall >= 20:
+                if self.wood_search_stall == 28:
+                    self.wood_search_stall = 0
+                    return self.turn(observation, amount=6)
+                return self.walk(observation, jump=True)
             action, _ = self.seek_and_break(observation, LOG_BLOCKS, "wood", up_scan=True)
             return action
 
@@ -1680,7 +1987,14 @@ class Agent:
             # v5c：石镐后、熔炉前先确保台子就绪（有界准备/回台），
             # 避免下井后 tables=0、planks<4、无木可捡的 37 次无效 seek wood。
             if want in craftable:
+                self.shallow_mine = None
                 return craft_action(observation, want)
+            if self.fast_stone and (cobble < need or self.shallow_mine is not None):
+                if cobble < need and not equipped.get(pick_name) and slots.get(pick_name) is not None:
+                    return slot_action(observation, "equip", slots[pick_name])
+                action = self._shallow_square_step(observation, cobble, need)
+                if action is not None:
+                    return action
             target = self.alcove_table_pos or self.table_pos
             has_materials = cobble >= need and (want == "furnace" or sticks >= 2)
             if (has_materials and target is not None and tables == 0
@@ -1810,8 +2124,7 @@ class Agent:
                 action, _ = self.seek_and_break(observation, IRON_BLOCKS, "iron_ore", explore=True)
                 return action
             if self.furnace_placed and self.furnace_pos is not None:
-                # Work outward from the furnace level. Keep the floor intact so
-                # a newly found vein still has a walkable route back to smelting.
+                # Work outward from the furnace level, leaving a route back.
                 self.iron_search_steps += 1
                 phase = (self.iron_search_steps - 1) % 104
                 if phase < 8:

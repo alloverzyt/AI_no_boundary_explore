@@ -35,112 +35,29 @@ jobs:
       - name: Byte-compile policy and validator modules
         run: |
           python -m py_compile agent/agent.py agent/planner.py agent/model_api.py \
-            agent/vision.py agent/minecraft_actions.py scripts/validate_practice.py
+            agent/vision.py agent/minecraft_actions.py scripts/validate_practice.py scripts/practice_runner.py
 
   practice-stages:
     needs: offline-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [woodcraft, stone-tools, iron-age]
     steps:
-      - name: Check out the PR revision
-        uses: actions/checkout@v4
-
-      - name: Prepare the official practice package with this branch's agent
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import json
-          import shutil
-          import zipfile
-          from pathlib import Path
-
-          source = Path("比赛资料库/02_比赛信息整理/官方资料存档/下载/赛道B_智能体开发包.zip")
-          target = Path("practice-package")
-          target.mkdir()
-          with zipfile.ZipFile(source) as archive:
-              for entry in archive.infolist():
-                  path = Path(entry.filename)
-                  if path.is_absolute() or ".." in path.parts:
-                      raise RuntimeError(f"unsafe package path: {entry.filename}")
-              archive.extractall(target)
-
-          for name in ("agent.py", "action_items.json", "config.json", "minecraft_actions.py",
-                       "model_api.py", "planner.py", "vision.py"):
-              shutil.copy2(Path("agent") / name, target / name)
-          config_path = target / "config.json"
-          config = json.loads(config_path.read_text(encoding="utf-8"))
-          config["model"] = {"name": "offline", "api_url": "", "api_key": ""}
-          config_path.write_text(json.dumps(config), encoding="utf-8")
-          PY
-          python3 practice-package/pack_agent.py --policy offline --output agent.zip \
-            --extra planner.py vision.py
-
-      - name: Run woodcraft against the official Docker environment
-        shell: bash
-        run: |
-          docker pull --platform linux/amd64 docker.io/streetartist/uestc-minecraft-controller
-          docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap 4g \
-            --pids-limit 512 --shm-size 512m --network none \
-            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace" --workdir /tmp \
-            -e PYTHONPATH=/workspace/practice-package -e PYTHONDONTWRITEBYTECODE=1 \
-            --entrypoint xvfb-run docker.io/streetartist/uestc-minecraft-controller \
-            -a python3 -u /workspace/practice-package/practice.py \
-            --package /workspace/agent.zip \
-            --scenes /workspace/practice-package/practice-scenes.json \
-            --output /workspace/practice-output --only woodcraft --no-video
-
-      - name: Validate the woodcraft practice results
-        shell: bash
-        run: |
-          sudo chown -R "$(id -u):$(id -g)" practice-output
-          python3 scripts/validate_practice.py --output practice-output
-
-      - name: Run stone-tools against the official Docker environment
-        shell: bash
-        run: |
-          docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap 4g \
-            --pids-limit 512 --shm-size 512m --network none \
-            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace" --workdir /tmp \
-            -e PYTHONPATH=/workspace/practice-package -e PYTHONDONTWRITEBYTECODE=1 \
-            --entrypoint xvfb-run docker.io/streetartist/uestc-minecraft-controller \
-            -a python3 -u /workspace/practice-package/practice.py \
-            --package /workspace/agent.zip \
-            --scenes /workspace/practice-package/practice-scenes.json \
-            --output /workspace/stone-practice-output --only stone-tools --no-video
-
-      - name: Validate the stone-tools practice results
-        shell: bash
-        run: |
-          sudo chown -R "$(id -u):$(id -g)" stone-practice-output
-          python3 scripts/validate_practice.py --output stone-practice-output --stage stone-tools
-
-      - name: Run iron-age against the official Docker environment
-        shell: bash
-        run: |
-          docker run --rm --init --platform linux/amd64 --cpus 4 --memory 4g --memory-swap 4g \
-            --pids-limit 512 --shm-size 512m --network none \
-            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace" --workdir /tmp \
-            -e PYTHONPATH=/workspace/practice-package -e PYTHONDONTWRITEBYTECODE=1 \
-            --entrypoint xvfb-run docker.io/streetartist/uestc-minecraft-controller \
-            -a python3 -u /workspace/practice-package/practice.py \
-            --package /workspace/agent.zip \
-            --scenes /workspace/practice-package/practice-scenes.json \
-            --output /workspace/iron-practice-output --only iron-age --no-video
-
-      - name: Validate the iron-age practice results
-        shell: bash
-        run: |
-          sudo chown -R "$(id -u):$(id -g)" iron-practice-output
-          python3 scripts/validate_practice.py --output iron-practice-output --stage iron-age
-
-      - name: Upload world, trace, and agent logs
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run and validate the official practice stage
+        run: python scripts/practice_runner.py run --stage "${{ matrix.stage }}" --output .practice/ci
+      - name: Upload practice evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: minedojo-stages-${{ github.run_id }}
-          path: |
-            practice-output/
-            stone-practice-output/
-            iron-practice-output/
+          name: minedojo-${{ matrix.stage }}-${{ github.run_id }}
+          path: .practice/ci/
+          include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14

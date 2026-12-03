@@ -177,6 +177,7 @@ class Agent:
         self.last_normal_log_count = 0
         self.trunk_probes = []
         self.trunk_probe_budget = 0
+        self.charcoal_trunk = None
         self.escape_start = None
         self.escape_yaw = 0.0
         self.escape_last_pos = None
@@ -2372,6 +2373,12 @@ class Agent:
             # 但因为只剩 2 个木板，craftable 里始终没有木镐。
             if (not self.table_placed and tables == 0 and planks >= 7
                     and sticks >= 2 and "crafting_table" in craftable):
+                # Placement turns away from the trunk. Save its last observed
+                # block so the charcoal kit can check it before roaming.
+                if self.scored_full and _is_any(hit.get("block_name"), LOG_BLOCKS):
+                    target = self._block_key(hit)
+                    if target is not None and all(value is not None for value in target):
+                        self.charcoal_trunk = target
                 return craft_action(observation, "crafting_table")
 
             if self.table_placed:
@@ -2461,6 +2468,14 @@ class Agent:
                     action = self._pickup_step(observation)
                     if action is not None:
                         return action
+                if self.charcoal_trunk is not None:
+                    if self.charcoal_trunk not in self.trunk_probes:
+                        self.trunk_probes.insert(0, self.charcoal_trunk)
+                    self.trunk_probe_budget = max(self.trunk_probe_budget, 100)
+                    self.charcoal_trunk = None
+                action = self._probe_collected_trunk(observation)
+                if action is not None:
+                    return action
                 action, _ = self.seek_and_break(observation, LOG_BLOCKS, "wood", up_scan=True)
                 return action
 

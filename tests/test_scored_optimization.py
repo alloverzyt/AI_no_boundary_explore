@@ -256,6 +256,20 @@ class ScoredOptimizationTests(unittest.TestCase):
         self.assertNotEqual(action[5:7], [4, CRAFT_ITEMS.index("planks")])
         self.assertEqual(self.agent.charcoal_log_steps, 0)
 
+    def test_charcoal_kit_uses_trunk_seen_before_table_placement(self):
+        position = (0.5, 68.0, 0.5)
+        trunk = (0, 69, 2)
+        materials = [row("planks", 7, 0), row("stick", 4, 1)]
+        before_placement = obs(materials, ["crafting_table"], block="wood", distance=1.5,
+                               position=position, traced=trunk)
+        self.assertCraft(self.agent.act(before_placement), "crafting_table")
+        self.assertEqual(self.agent.charcoal_trunk, trunk)
+        kit = [row("wooden_pickaxe", 1, 0, True), row("stick", 7, 1),
+               row("crafting_table", 1, 2)]
+        turned_away = obs(kit, yaw=90, position=position)
+        self.assertEqual(self.agent.act(turned_away)[4], 6)
+        self.assertEqual(self.agent.trunk_probes[0], trunk)
+
     def test_charcoal_kit_collects_log_drop_before_searching_again(self):
         inv = [row("wooden_pickaxe", 1, 0, True), row("stick", 10, 1),
                row("crafting_table", 1, 2)]

@@ -95,6 +95,7 @@ class Agent:
         self.table_reclaim_steps = 0
         self.table_reclaim_target = None
         self.table_reclaim_hits = 0
+        self.carry_reclaim_done_wood = False
         self.carry_reclaim_done_furnace = False
         self.carry_reclaim_done_stone = False
         self.carry_reclaim_stage = None
@@ -726,7 +727,9 @@ class Agent:
             self.table_fail = 0
             self.table_abandon_logged = False
             self.carry_reclaim_stage = None
-            if stage == "furnace":
+            if stage == "wood":
+                self.carry_reclaim_done_wood = True
+            elif stage == "furnace":
                 self.carry_reclaim_done_furnace = True
             else:
                 self.carry_reclaim_done_stone = True
@@ -735,7 +738,9 @@ class Agent:
         if self.carry_reclaim_stage != stage:
             target = self.alcove_table_pos or self.table_pos
             if target is None or math.dist(self._p(obs), target) > 6.0:
-                if stage == "furnace":
+                if stage == "wood":
+                    self.carry_reclaim_done_wood = True
+                elif stage == "furnace":
                     self.carry_reclaim_done_furnace = True
                 else:
                     self.carry_reclaim_done_stone = True
@@ -749,7 +754,9 @@ class Agent:
         if self.table_reclaim_steps <= 0 or target is None:
             self.table_reclaim_target = None
             self.carry_reclaim_stage = None
-            if stage == "furnace":
+            if stage == "wood":
+                self.carry_reclaim_done_wood = True
+            elif stage == "furnace":
                 self.carry_reclaim_done_furnace = True
             else:
                 self.carry_reclaim_done_stone = True
@@ -870,6 +877,31 @@ class Agent:
             self.torch_fail = getattr(self, "torch_fail", 0) + 1
             self.log("side quest: torch placement retry #%d" % self.torch_fail)
 
+    def _equip_safe_fuel_first(self, obs, counts, slots):
+        """MineDojo CraftingHelper.burnInventory 按 slot 0..35 顺序烧燃料；
+        冶炼前若 stick/crafting_table/log 任一受保护物品槽位靠前且 slot 0 还不是安全燃料，
+        先 1 步 equip 把 coal/log2/wooden_pickaxe/planks 换到 slot 0 当燃料，彻底防误烧！
+        """
+        protected = [slots[k] for k in ("stick", "crafting_table", "log") if slots.get(k) is not None]
+        if not protected:
+            return None
+        earliest_protected = min(protected)
+        candidates = ["log2", "wooden_pickaxe"]
+        if getattr(self, "torch_seen", False) or counts.get("coal", 0) >= 2:
+            candidates.insert(0, "coal")
+        if counts.get("planks", 0) >= 1:
+            candidates.append("planks")
+        # 若 slot 0 已经是安全燃料，直接安全冶炼，避免反复换槽
+        for fuel in candidates:
+            if slots.get(fuel) == 0:
+                return None
+        for fuel in candidates:
+            fslot = slots.get(fuel)
+            if fslot is not None and fslot > 0 and earliest_protected < fslot:
+                self.log("fuel guard: equip %s (slot %d) before protected slot %d" % (fuel, fslot, earliest_protected))
+                return slot_action(obs, "equip", fslot)
+        return None
+
     def _side_quest_step(self, obs, counts, slots, craftable):
         """在完整计分局低开销拿满 5 分支线分（coal 2 + torch 1 + placed_torch 2）。"""
         if not getattr(self, "scored_full", False) or getattr(self, "torch_placed", False):
@@ -918,6 +950,9 @@ class Agent:
                 or counts.get("stick", 0) >= 3
             )
             if has_spare_fuel:
+                guard = self._equip_safe_fuel_first(obs, counts, slots)
+                if guard is not None:
+                    return guard
                 self.log("side quest: smelt charcoal (coal)")
                 return craft_action(obs, "coal")
         return None
@@ -1627,13 +1662,7 @@ class Agent:
             self.arb_cd = cd - 1
             return None
         if vision is not None and (dist is None or float(dist) > 6.0):
-            off = None
-            if (getattr(self, "scored_full", False)
-                    and len(getattr(self, "bad_tree_centers", ())) >= 1
-                    and hasattr(vision, "birch_offset")):
-                off = vision.birch_offset(obs)
-            if off is None:
-                off = vision.detect_offset(obs)
+            off = vision.detect_offset(obs)
             if off is not None and abs(off) > 0.25:
                 sign = 1 if off > 0 else -1
                 if getattr(self, "arb_sign", 0) == sign:
@@ -2009,6 +2038,15 @@ class Agent:
             return self.noop(observation)
         if self.pillar is not None:
             return self._climb_out(observation)
+        # 全局防溺水保护：身处水体 (y<=63.2 且见水，或水下掉血) 时必须按跳跃键浮头游上岸，杜绝溺水扣分！
+        if self.scored_full:
+            pos_h = self._p(observation)
+            hp_now = float(observation.get("health", 20.0) or 20.0)
+            if (pos_h[1] <= 63.2 and _is_any(hit.get("block_name"), ("water", "flowing_water"))
+                    and (hit.get("block_distance") is None or float(hit["block_distance"]) <= 4.0)):
+                return self.walk(observation, forward=1, jump=True)
+            if pos_h[1] <= 63.2 and hp_now < 19.0 and counts.get("wooden_pickaxe", 0) == 0:
+                return self.walk(observation, forward=1, jump=True)
         # 放置失败后先做一个有界的换姿势动作，再重试，避免原地死循环。
         recovery = getattr(self, "table_recover", None)
         if recovery is not None:
@@ -2046,6 +2084,9 @@ class Agent:
         # 已有更高一级的镐（石镐/铁镐）时不再回退重走木制；官方里程碑是
         # “曾经合法获得”，旧木镐丢失不撤销已有进度（P1-05）。
         if wpick == 0 and spick == 0 and counts.get("iron_pickaxe", 0) == 0:
+            # 木制阶段若不慎掉进地表天然矿洞/峡谷 (y<58)，优先清顶垫块/挖阶梯爬回地面找树！
+            if self.scored_full and self._p(observation)[1] < 58.0:
+                return self._climb_out(observation)
             # 5/5 实跑验证：记录产出 log2 的树干并拉黑 4.5 格半径；连续新增 2 块 log2 时
             # 走 50 步 nav_step 逃离，途中见到未拉黑的新树干立刻停步开砍。
             good_wood = counts.get("log", 0) + planks + sticks
@@ -2272,16 +2313,19 @@ class Agent:
             return craft_action(observation, "iron_pickaxe")
 
         # 拿完木镐后（C木已锁定）：
-        # 1) 补足 >=10 根抗烧木棍（石镐2 + 火把1 + MineDojo熔炉炼3铁矿会优先烧掉最多5根stick + 铁镐2 = 10）；
-        # 2) 再留 1 块普通 log 专供熔炉烧木炭，100% 稳拿 side=5/5 支线满分（无需碰运气遇煤矿）；
-        # 3) 地表有界 220 步（仅影响 C石/C铁 不超过 ~0.15 分，换取 +5.00 支线分与 100% 通关确定性）。
+        # 1) 备足 >=8 根木棍（石镐#1用2 + 石镐#2用2 + 火把用1 + 铁镐用2 = 7根，留余量1根，且有 slot 0 燃料保护绝不被熔炉烧！）；
+        # 2) 再留 1 块普通 log 专供熔炉烧木炭，100% 稳拿 side=5/5 支线满分。
         if self.scored_full and wpick >= 1 and spick == 0 and furnace == 0:
-            if sticks < 10 and planks >= 2 and "stick" in craftable:
+            if sticks < 8 and planks >= 2 and "stick" in craftable:
                 return craft_action(observation, "stick")
-            if sticks < 10 and planks < 2 and counts.get("log", 0) >= 1 and "planks" in craftable:
+            if sticks < 8 and planks < 2 and counts.get("log", 0) >= 1 and "planks" in craftable:
                 return craft_action(observation, "planks")
-            need_kit = (sticks < 10) or (not self.coal_seen and counts.get("log", 0) < 1)
-            if need_kit and self._near_surface(observation) and self.charcoal_log_steps < 220:
+            if not self.carry_reclaim_done_wood:
+                reclaim = self._reclaim_table_into_bag(observation, tables, "wood")
+                if reclaim is not None:
+                    return reclaim
+            need_kit = (sticks < 8) or (not self.coal_seen and counts.get("log", 0) < 1)
+            if need_kit and self._near_surface(observation) and self.charcoal_log_steps < 160:
                 self.charcoal_log_steps += 1
                 action, _ = self.seek_and_break(observation, LOG_BLOCKS, "wood", up_scan=True)
                 return action
@@ -2492,6 +2536,7 @@ class Agent:
         if (self.scored_full and raw_iron + ingots < 3 and counts.get("iron_pickaxe", 0) == 0
                 and need_spare_spick and cobble >= 3):
             if "stone_pickaxe" in craftable:
+                self.carry_reclaim_done_stone = False
                 return craft_action(observation, "stone_pickaxe")
             if sticks < 5 and planks >= 2 and "stick" in craftable:
                 return craft_action(observation, "stick")
@@ -2508,6 +2553,9 @@ class Agent:
             # furnace/fuel is not ready, continue mining rather than issuing an
             # invalid repeated smelt request forever.
             if raw_iron and "iron_ingot" in craftable:
+                guard = self._equip_safe_fuel_first(observation, counts, slots)
+                if guard is not None:
+                    return guard
                 return craft_action(observation, "iron_ingot")
             best_pick = self._best_pick(counts)
             if (best_pick and not equipped.get(best_pick)
@@ -2698,6 +2746,9 @@ class Agent:
 
         if ingots < 3:
             if "iron_ingot" in craftable:
+                guard = self._equip_safe_fuel_first(observation, counts, slots)
+                if guard is not None:
+                    return guard
                 return craft_action(observation, "iron_ingot")
             return self.noop(observation)
 

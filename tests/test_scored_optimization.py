@@ -55,8 +55,9 @@ class ScoredOptimizationTests(unittest.TestCase):
         self.assertEqual(action[5:7], [4, CRAFT_ITEMS.index(item)])
 
     def test_side_quest_smelts_coal_crafts_torch_and_places_before_iron_pickaxe(self):
-        inv1 = [row("stone_pickaxe", 1, 0, True), row("log", 1, 1),
-                row("planks", 2, 2), row("stick", 2, 3), row("iron_ingot", 3, 4)]
+        # 1) 在熔炉旁且有普通 log 与燃料（planks 已在 slot 0 作燃料）-> 先烧 1 个木炭 (coal)
+        inv1 = [row("planks", 2, 0, True), row("log", 1, 1),
+                row("stone_pickaxe", 1, 2), row("stick", 2, 3), row("iron_ingot", 3, 4)]
         a1 = self.agent.act(obs(inv1, ["coal", "iron_pickaxe"], block="stone", distance=1.6, pitch=90))
         self.assertCraft(a1, "coal")
 
@@ -161,6 +162,17 @@ class ScoredOptimizationTests(unittest.TestCase):
                          position=(3.7, 14.0, 266.5), traced=(4, 14, 266))
         self.assertEqual(self.agent.act(feet_stone)[5], 3)
 
+    def test_wooden_pickaxe_stage_reclaims_table_before_searching_for_more_logs(self):
+        inv = [row("wooden_pickaxe", 1, 0, True), row("planks", 1, 1), row("stick", 6, 2)]
+        frame = obs(inv, block="crafting_table", distance=1.2, pitch=45,
+                    position=(0.5, 68.0, 0.5), traced=(0, 68, 1))
+        self.assertEqual(self.agent.act(frame)[5], 3)
+        self.assertEqual(self.agent.charcoal_log_steps, 0)
+        carried = obs(inv + [row("crafting_table", 1, 3)], position=(0.5, 68.0, 0.5))
+        self.agent.act(carried)
+        self.assertTrue(self.agent.carry_reclaim_done_wood)
+        self.assertIsNone(self.agent.table_pos)
+
     def test_furnace_readiness_reclaims_nearby_table_instead_of_wandering(self):
         self.agent.table_pos = (0, 68, 1)
         inv = [row("stone_pickaxe", 1, 0, True), row("planks", 1, 1), row("stick", 4, 2)]
@@ -169,6 +181,37 @@ class ScoredOptimizationTests(unittest.TestCase):
         action = self.agent.act(frame)
         # 应直接攻击回收脚边工作台进包，绝不丢台跑去找树
         self.assertEqual(action[5], 3)
+
+    def test_smelt_equips_log2_to_slot_zero_to_protect_sticks(self):
+        self.agent.coal_seen = True
+        self.agent.torch_placed = True
+        self.agent.carry_reclaim_done_stone = True
+        self.agent.furnace_placed = True
+        # stick 在 slot 1（靠前），log2 在 slot 5（靠后）-> 必须先 1 步 equip slot 5 到 slot 0
+        inv = [row("stone_pickaxe", 1, 0, True), row("stick", 3, 1),
+               row("iron_ore", 3, 2), row("log2", 6, 5)]
+        a1 = self.agent.act(obs(inv, ["iron_ingot"], block="stone", distance=1.6,
+                                pitch=0.0, position=(0.5, 36.0, 0.5), traced=(0, 37, 1)))
+        self.assertEqual((a1[5], a1[7]), (5, 5))
+        # log2 换到 slot 0 后，立刻发出 smelt iron_ingot
+        inv2 = [row("log2", 6, 0, True), row("stick", 3, 1),
+                row("iron_ore", 3, 2), row("stone_pickaxe", 1, 5)]
+        a2 = self.agent.act(obs(inv2, ["iron_ingot"], block="stone", distance=1.6,
+                                pitch=0.0, position=(0.5, 36.0, 0.5), traced=(0, 37, 1)))
+        self.assertCraft(a2, "iron_ingot")
+        # crafting_table 在 slot 1、log2 在 slot 4 时也必须先换 log2 到 slot 0 保护工作台
+        inv3 = [row("stone_pickaxe", 1, 0, True), row("crafting_table", 1, 1),
+                row("iron_ore", 3, 2), row("log2", 4, 4)]
+        a3 = self.agent.act(obs(inv3, ["iron_ingot"], block="stone", distance=1.6,
+                                pitch=0.0, position=(0.5, 36.0, 0.5), traced=(0, 37, 1)))
+        self.assertEqual((a3[5], a3[7]), (5, 4))
+
+    def test_global_drowning_guard_swims_up_in_water(self):
+        frame = obs([], [], block="water", distance=1.5, pitch=0.0,
+                    position=(16.5, 62.5, 259.5))
+        action = self.agent.act(frame)
+        self.assertEqual(action[0], 1)
+        self.assertEqual(action[2], 1)
 
     def test_reset_clears_scored_side_quest_state(self):
         self.agent.coal_seen = True

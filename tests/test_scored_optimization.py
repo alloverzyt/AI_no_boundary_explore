@@ -83,18 +83,63 @@ class ScoredOptimizationTests(unittest.TestCase):
     def test_furnace_alcove_skips_crafting_table_cell(self):
         self.agent.alcove_table_pos = (0, 50, 1)
         self.agent.table_pos = (0, 50, 1)
-        inv = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 4), row("iron_ore", 1, 5)]
+        inv = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 4), row("iron_ore", 3, 5)]
         frame = obs(inv, [], block="crafting_table", distance=1.4, pitch=60,
                     yaw=0.0, position=(0.5, 50.0, 0.5), traced=(0, 50, 1))
         action = self.agent.act(frame)
         self.assertNotEqual(action[5], 6)
         self.assertNotEqual(action[4], 12)
 
+    def test_scored_iron_search_keeps_furnace_portable_for_partial_batch(self):
+        inv = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 1),
+               row("iron_ore", 2, 2), row("stick", 4, 3)]
+        frame = obs(inv, block="stone", distance=1.5, position=(0.5, 40.0, 0.5),
+                    traced=(0, 41, 1))
+        self.agent.carry_reclaim_done_stone = True
+        self.assertEqual(self.agent.act(frame)[5], 3)
+        self.assertFalse(self.agent.furnace_pending)
+
+    def test_broken_stone_pick_converts_spare_log_to_restock_sticks(self):
+        self.agent.furnace_placed = True
+        self.agent.torch_placed = True
+        self.agent.carry_reclaim_done_stone = True
+        inv = [row("wooden_pickaxe", 1, 0, True), row("stick", 3, 1),
+               row("cobblestone", 3, 2), row("log", 1, 3)]
+        frame = obs(inv, ["planks", "stone_pickaxe"], position=(0.5, 40.0, 0.5))
+        self.assertCraft(self.agent.act(frame), "planks")
+
+    def test_complete_iron_batch_preempts_low_durability_replacement(self):
+        self.agent.furnace_placed = True
+        self.agent.torch_placed = True
+        pick = row("stone_pickaxe", 1, 0, True)
+        pick["cur_durability"] = 12
+        inv = [pick, row("iron_ore", 3, 1), row("stick", 3, 2),
+               row("cobblestone", 3, 3)]
+        frame = obs(inv, ["stone_pickaxe", "iron_ingot"], position=(0.5, 40.0, 0.5))
+        self.assertCraft(self.agent.act(frame), "iron_ingot")
+
+    def test_vein_scan_turns_eight_times_at_each_pitch(self):
+        self.agent.carry_reclaim_done_stone = True
+        self.agent.iron_vein_scan = policy.IRON_VEIN_SCAN_STEPS
+        inventory = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 1),
+                     row("iron_ore", 1, 2)]
+        pitch = yaw = 0
+        headings = {angle: [] for angle in policy.IRON_VEIN_PITCHES}
+        for _ in range(policy.IRON_VEIN_SCAN_STEPS + 4):
+            frame = obs(inventory, pitch=pitch, yaw=yaw, position=(0.5, 40.0, 0.5))
+            action = self.agent.act(frame)
+            pitch += (action[3] - 12) * 15
+            yaw = (yaw + (action[4] - 12) * 15) % 360
+            if action[4] != 12:
+                headings[pitch].append(yaw)
+        self.assertTrue(all(len(set(values)) == 8 for values in headings.values()))
+        self.assertEqual(self.agent.iron_vein_scan, 0)
+
     def test_furnace_fail_limit_resets_instead_of_deadlocking_noop(self):
         self.agent.coal_seen = True
         self.agent.torch_placed = True
         self.agent.furnace_fail = 6
-        inv = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 1), row("iron_ore", 1, 2)]
+        inv = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 1), row("iron_ore", 3, 2)]
         frame = obs(inv, [], block="stone", distance=1.5, pitch=0.0,
                     position=(0.5, 36.0, 0.5), traced=(0, 37, 1))
         action = self.agent.act(frame)
@@ -173,6 +218,54 @@ class ScoredOptimizationTests(unittest.TestCase):
         self.assertTrue(self.agent.carry_reclaim_done_wood)
         self.assertIsNone(self.agent.table_pos)
 
+    def test_wood_escape_prefers_unvisited_ground(self):
+        position = (0.5, 68.0, 0.5)
+        self.assertEqual(self.agent._wood_escape_heading(position, 0), 0)
+        self.agent.wood_explored_cells.update((0, z) for z in (1, 2, 3))
+        self.assertEqual(self.agent._wood_escape_heading(position, 0), 45)
+
+    def test_usable_log_pickup_prioritizes_remaining_trunk(self):
+        self.agent.wood_key = (0, 68, 2)
+        inventory = [row("log", 1, 0)]
+        self.assertCraft(self.agent.act(obs(inventory, ["planks"], position=(0.5, 68.0, 0.5))), "planks")
+        frame = obs([row("planks", 2, 0), row("stick", 4, 1)], block="wood", distance=1.5,
+                    position=(0.5, 68.0, 0.5), traced=(0, 69, 2))
+        self.assertEqual(self.agent.act(frame)[5], 3)
+
+    def test_unknown_trunk_is_not_rejected_by_bark_color(self):
+        self.agent.bad_tree_centers = [(30, 30)]
+        frame = obs(block="wood", distance=1.5, position=(0.5, 68.0, 0.5),
+                    traced=(0, 69, 2))
+        with patch.object(policy, "vision") as vision:
+            vision.center_wood_is_log2.return_value = True
+            action, _ = self.agent.seek_and_break(frame, policy.LOG_BLOCKS, "wood")
+        self.assertEqual(action[5], 3)
+        self.assertEqual(self.agent.bad_tree_centers, [(30, 30)])
+
+    def test_six_sticks_spends_available_log_to_cover_replacement_pick(self):
+        inv = [row("wooden_pickaxe", 1, 0, True), row("stick", 6, 1),
+               row("crafting_table", 1, 2), row("log", 1, 3)]
+        frame = obs(inv, ["planks"], position=(0.5, 68.0, 0.5))
+        self.assertCraft(self.agent.act(frame), "planks")
+
+    def test_charcoal_kit_keeps_last_log_with_enough_sticks(self):
+        inv = [row("wooden_pickaxe", 1, 0, True), row("stick", 7, 1),
+               row("crafting_table", 1, 2), row("log", 1, 3)]
+        frame = obs(inv, ["planks"], position=(0.5, 68.0, 0.5))
+        action = self.agent.act(frame)
+        self.assertNotEqual(action[5:7], [4, CRAFT_ITEMS.index("planks")])
+        self.assertEqual(self.agent.charcoal_log_steps, 0)
+
+    def test_charcoal_kit_collects_log_drop_before_searching_again(self):
+        inv = [row("wooden_pickaxe", 1, 0, True), row("stick", 10, 1),
+               row("crafting_table", 1, 2)]
+        frame = obs(inv, position=(0.5, 68.0, 0.5), yaw=0)
+        self.agent.wood_key = (0, 68, 3)
+        self.agent._start_log_pickup(frame)
+        before = self.agent.pickup_steps
+        self.assertEqual(self.agent.act(frame)[0], 1)
+        self.assertEqual(self.agent.pickup_steps, before - 1)
+
     def test_furnace_readiness_reclaims_nearby_table_instead_of_wandering(self):
         self.agent.table_pos = (0, 68, 1)
         inv = [row("stone_pickaxe", 1, 0, True), row("planks", 1, 1), row("stick", 4, 2)]
@@ -181,6 +274,53 @@ class ScoredOptimizationTests(unittest.TestCase):
         action = self.agent.act(frame)
         # 应直接攻击回收脚边工作台进包，绝不丢台跑去找树
         self.assertEqual(action[5], 3)
+
+    def test_iron_search_switches_from_stairs_to_tunnel_at_level_40(self):
+        self.agent.carry_reclaim_done_stone = True
+        inventory = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 1)]
+        with patch.object(self.agent, "_iron_stair_step", wraps=self.agent._iron_stair_step) as stairs:
+            self.agent.act(obs(inventory, position=(0.5, 41.0, 0.5)))
+            self.assertEqual(stairs.call_count, 1)
+            frame = obs(inventory, block="stone", distance=1.0,
+                        position=(0.5, 40.0, 0.5), traced=(0, 41, 1))
+            self.assertEqual(self.agent.act(frame)[5], 3)
+            self.assertEqual(stairs.call_count, 1)
+
+    def test_iron_stair_requires_solid_support_before_walking(self):
+        position = (0.5, 44.0, 0.5)
+        for block, traced, should_walk in (
+                ("stone", (0, 42, 1), True), ("lava", (0, 42, 1), False),
+                ("stone", (0, 41, 1), False), ("none_in_range", None, False)):
+            with self.subTest(block=block, traced=traced):
+                self.agent.iron_stair = {"origin": (0, 0), "target": (0, 1),
+                                         "feet": 44, "phase": 2, "budget": 20}
+                frame = obs(block=block, distance=2.5 if traced else None,
+                            pitch=60, position=position, traced=traced)
+                self.assertEqual(self.agent._iron_stair_step(frame)[0] == 1, should_walk)
+
+    def test_wooden_pickaxe_relocates_away_from_iron_without_pitch_loop(self):
+        inv = [row("wooden_pickaxe", 1, 0, True)]
+        floor = obs(inv, block="iron_ore", distance=1.6, pitch=90,
+                    position=(0.5, 58.0, 0.5), traced=(0, 57, 0))
+        self.assertNotEqual(self.agent.dig_down(floor)[5], 3)
+        self.assertGreater(self.agent.dig_escape, 0)
+        self.assertLess(self.agent.dig_down(floor)[3], 12)
+        level = obs(inv, pitch=0, position=(0.5, 58.0, 0.5))
+        action = self.agent.dig_down(level)
+        self.assertEqual(action[0], 1)
+        self.assertEqual(action[3], 12)
+
+    def test_replacement_pick_preserves_iron_pickaxe_sticks(self):
+        self.agent.furnace_placed = True
+        self.agent.carry_reclaim_done_stone = True
+        inventory = [row("wooden_pickaxe", 1, 0, True), row("cobblestone", 3, 1)]
+        for sticks in (2, 3, 4):
+            with self.subTest(sticks=sticks):
+                frame = obs(inventory + [row("stick", sticks, 2)], ["stone_pickaxe"],
+                            position=(0.5, 30.0, 0.5))
+                action = self.agent.act(frame)
+                crafted = action[5:7] == [4, CRAFT_ITEMS.index("stone_pickaxe")]
+                self.assertEqual(crafted, sticks >= 4)
 
     def test_smelt_equips_log2_to_slot_zero_to_protect_sticks(self):
         self.agent.coal_seen = True

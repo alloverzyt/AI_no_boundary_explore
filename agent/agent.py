@@ -62,6 +62,12 @@ LIQUID_BLOCKS = ("water", "flowing_water", "lava", "flowing_lava")
 COAL_BLOCKS = ("coal_ore", "coal")
 FUEL_ITEMS = ("coal", "charcoal", "coal_block", "log", "log2", "wood", "planks", "stick")
 DIG_STALL_LIMIT = 120     # 连续有效攻击但无公开进展 -> 有界退出竖井（原木约需 60~80 下）
+IRON_TUNNEL_LEVEL = 40
+# Eight headings at each pitch, including steep angles for ore sharing a
+# vertical face with the block just harvested.
+IRON_VEIN_PITCHES = (0, 30, -30, 60, -60)
+IRON_VEIN_HEADINGS = 8
+IRON_VEIN_SCAN_STEPS = len(IRON_VEIN_PITCHES) * IRON_VEIN_HEADINGS
 
 REACH = 4.0
 STUCK_WINDOW = 8
@@ -168,10 +174,14 @@ class Agent:
         self.log2_streak = 0
         self.last_log2_count = 0
         self.last_good_wood_count = 0
+        self.last_normal_log_count = 0
+        self.trunk_probes = []
+        self.trunk_probe_budget = 0
         self.escape_start = None
         self.escape_yaw = 0.0
         self.escape_last_pos = None
         self.escape_stall = 0
+        self.wood_explored_cells = set()
         self.pickup_steps = 0
         self._pickup_base_log = 0
         self.pickup_target = None
@@ -203,6 +213,7 @@ class Agent:
         self.gravel_hits = 0
         self.iron_wall_scan_y = None
         self.iron_wall_scan_steps = 0
+        self.iron_stair = None
         self.iron_tunnel_anchor = None
         self.iron_tunnel_stall = 0
         self.iron_tunnel_phase = "head"
@@ -360,19 +371,6 @@ class Agent:
                     and _is_any(target, group) and key is not None and key[0] is not None):
                 if any(math.hypot(key[0] - bx, key[2] - bz) <= 4.5
                        for bx, bz in getattr(self, "bad_tree_centers", ())):
-                    self.lock_key = None
-                    self.lock_hits = 0
-                    self.wood_key = None
-                    self.wood_hits = 0
-                    return self.turn(obs, amount=4), False
-                # 已确认当前林地含 log2 且尚未凑够木板时，用准星中心树皮色 0 步识别并秒拒 dark_oak/acacia！
-                if (len(getattr(self, "bad_tree_centers", ())) >= 1
-                        and vision is not None and hasattr(vision, "center_wood_is_log2")
-                        and key != self.wood_key and vision.center_wood_is_log2(obs)):
-                    tc = (key[0], key[2])
-                    if not any(math.hypot(tc[0] - bx, tc[1] - bz) <= 3.0 for bx, bz in self.bad_tree_centers):
-                        self.bad_tree_centers.append(tc)
-                        self.log("vision rejected log2 bark at (%.1f, %.1f)" % tc)
                     self.lock_key = None
                     self.lock_hits = 0
                     self.wood_key = None
@@ -587,6 +585,59 @@ class Agent:
         return self.walk(obs, forward=1), False
 
     # ------------------------------------------------------------ 掉落物捡取
+    @staticmethod
+    def _wood_exploration_cell(x, z):
+        return math.floor(x / 5), math.floor(z / 5)
+
+    def _wood_escape_heading(self, position, yaw):
+        """Prefer headings that leave previously visited ground."""
+        x, _, z = position
+        offsets = (0, 45, -45, 90, -90, 135, -135, 180)
+
+        def cost(offset):
+            angle = math.radians(yaw + offset)
+            seen = sum(
+                self._wood_exploration_cell(x - math.sin(angle) * distance,
+                                            z + math.cos(angle) * distance)
+                in self.wood_explored_cells
+                for distance in (6, 12, 18)
+            )
+            return seen, abs(offset)
+
+        return (yaw + min(offsets, key=cost)) % 360
+
+    def _probe_collected_trunk(self, obs):
+        """Check neighboring heights of a trunk that yielded usable wood."""
+        if not self.trunk_probes or self.trunk_probe_budget <= 0:
+            return None
+        self.trunk_probe_budget -= 1
+        target = self.trunk_probes[0]
+        pos = self._p(obs)
+        hit = self.hit(obs)
+        if (self._block_key(hit) == target and _is_any(hit.get("block_name"), LOG_BLOCKS)
+                and hit["block_distance"] <= REACH):
+            action, _ = self.seek_and_break(obs, LOG_BLOCKS, "wood", up_scan=True)
+            return action
+        if self.wood_key == target and self.wood_hits >= WOOD_BREAK_HITS:
+            self.trunk_probes.pop(0)
+            self._start_log_pickup(obs)
+            return self._pickup_step(obs)
+        yaw, distance = self._yaw_to_point(pos, target)
+        if distance > REACH:
+            self.trunk_probes.clear()
+            return None
+        view = obs.get("orientation") or {}
+        if yaw is not None:
+            turn = round(((yaw - float(view.get("yaw", 0)) + 180) % 360 - 180) / 15)
+            if turn:
+                return self.turn(obs, amount=turn)
+        pitch = math.degrees(math.atan2(pos[1] + 1.62 - target[1] - 0.5, distance))
+        aim = self.aim_pitch(obs, pitch)
+        if aim[3] != 12:
+            return aim
+        self.trunk_probes.pop(0)
+        return self.noop(obs) if self.trunk_probes else None
+
     def _start_log_pickup(self, obs):
         """原木被打掉：记录掉落点坐标，之后朝该坐标靠近拾取（v5）。
 
@@ -966,7 +1017,8 @@ class Agent:
         raw_iron = counts.get("iron_ore", 0)
         if not raw_iron:
             return None
-        if raw_iron + counts.get("iron_ingot", 0) < 3 and getattr(self, "iron_vein_scan", 0) > 0:
+        if raw_iron + counts.get("iron_ingot", 0) < 3 and self.scored_full:
+            # Keep the furnace portable until the full batch is ready.
             return None
         hit = self.hit(obs)
         if (raw_iron + counts.get("iron_ingot", 0) < 3
@@ -1761,21 +1813,24 @@ class Agent:
         """
         hit = self.hit(obs)
         cur = float((obs.get("orientation") or {}).get("pitch", 0.0))
-        if cur < 70:
-            return self.aim_pitch(obs, 90)          # 先低头到 -90 度（正 pitch=低头）
-        name = (hit.get("block_name") or "")
-        # 已进入脱困：先抬头离开竖井，再交给导航继续走。
-        if getattr(self, "dig_escape", 0) > 0:
-            self.dig_escape -= 1
+        # Finish horizontal relocation before aiming down for the next shaft.
+        if self.dig_escape > 0:
             if abs(cur) > 15:
                 return self.aim_pitch(obs, 0)
+            self.dig_escape -= 1
             return self.walk(obs, forward=1)
+        if cur < 70:
+            return self.aim_pitch(obs, 90)
+        name = hit.get("block_name") or ""
         # 基岩/液体：不攻击，有界恢复后换路线。
         if _is_any(name, UNBREAKABLE_BLOCKS) or _is_any(name, LIQUID_BLOCKS):
             self.dig_fail = getattr(self, "dig_fail", 0) + 1
             self.log("dig_down: %s is not mineable" % name)
             if self.dig_fail >= 3:
                 return self._dig_give_up(obs)
+            return self._dig_relocate(obs)
+        if (self.scored_full and _is_any(name, IRON_BLOCKS)
+                and not self.inv(obs)[0].get("stone_pickaxe")):
             return self._dig_relocate(obs)
         dist = hit.get("block_distance")
         if dist is not None and dist <= REACH and name not in ("", "none_in_range"):
@@ -1825,6 +1880,60 @@ class Agent:
             self.log("dig_down: walk stalled x12 -> jump forward")
             return self.walk(obs, forward=1, jump=True)
         return self.walk(obs, forward=1)            # 脚下没方块就挪一步
+
+    def _iron_stair_step(self, obs):
+        """Open an adjacent step and verify its support from the current ledge."""
+        x, y, z = self._p(obs)
+        feet = round(y)
+        cell = (math.floor(x), math.floor(z))
+        orientation = obs.get("orientation") or {}
+        yaw = float(orientation.get("yaw", 0))
+        hit = self.hit(obs)
+        state = self.iron_stair
+        if state is not None and state["phase"] == 3 and cell == state["target"]:
+            if y > state["feet"] - 0.85:
+                state["budget"] -= 1
+                if state["budget"] > 0:
+                    return self.noop(obs)
+            self.iron_stair = None
+            state = None
+        if abs(y - feet) > 0.08:
+            return self.noop(obs)
+        if state is None or state["feet"] != feet or state["origin"] != cell:
+            dx, dz = ((0, 1), (-1, 0), (0, -1), (1, 0))[round(yaw / 90) % 4]
+            state = self.iron_stair = {
+                "origin": cell, "target": (cell[0] + dx, cell[1] + dz),
+                "feet": feet, "phase": 0, "budget": 125,
+            }
+        state["budget"] -= 1
+        if state["budget"] <= 0 or _is_any(hit.get("block_name"), LIQUID_BLOCKS):
+            self.iron_stair = None
+            return self.turn(obs, amount=6)
+        tx, tz = state["target"]
+        direction, distance = self._yaw_to_point((x, y, z), (tx, feet, tz))
+        turn = round(((direction - yaw + 180) % 360 - 180) / 15)
+        if turn:
+            return self.turn(obs, amount=turn)
+        if state["phase"] == 3:
+            return self.walk(obs)
+
+        level = feet + 1 - state["phase"]
+        pitch = math.degrees(math.atan2(y + 1.62 - level - 0.5, distance))
+        aim = self.aim_pitch(obs, pitch)
+        if aim[3] != 12:
+            return aim
+        traced = self._block_key(hit)
+        if self._solid_mine_target(hit) and traced == (tx, level, tz):
+            return self.attack(obs)
+        if state["phase"] < 2:
+            state["phase"] += 1
+            return self.noop(obs)
+        if traced == (tx, feet - 2, tz) and self._solid_mine_target(hit):
+            state["phase"] = 3
+            return self.walk(obs)
+        # Unknown support, a wall hit at a different height, or open air.
+        self.iron_stair = None
+        return self.turn(obs, amount=6)
 
     def _shallow_turn(self, state):
         state["heading"] = (state["heading"] + 1) % 4
@@ -2092,6 +2201,16 @@ class Agent:
             good_wood = counts.get("log", 0) + planks + sticks
             cur_log2 = counts.get("log2", 0)
             pos_now = self._p(observation)
+            if self.scored_full:
+                self.wood_explored_cells.add(self._wood_exploration_cell(pos_now[0], pos_now[2]))
+            normal_logs = counts.get("log", 0)
+            if self.scored_full and normal_logs > self.last_normal_log_count:
+                trunk = self.pickup_target or self.wood_key
+                if trunk is not None and all(value is not None for value in trunk):
+                    tx, ty, tz = trunk
+                    self.trunk_probes = [(tx, ty + offset, tz) for offset in (1, 2, -1)]
+                    self.trunk_probe_budget = 170
+            self.last_normal_log_count = normal_logs
             if good_wood > self.last_good_wood_count:
                 self.log2_streak = 0
                 self.wood_relocate_steps = 0
@@ -2127,8 +2246,9 @@ class Agent:
                     self.escape_start = pos_now
                     self.escape_last_pos = pos_now
                     self.escape_stall = 0
-                    # 保持沿当前外扩全局方向持续跨出黑森林，绝不转回原处；遇水或卡死才顺时针换向。
+                    # Pick a heading from the ground explored in this episode.
                     cur_yaw = float((observation.get("orientation") or {}).get("yaw", 0.0))
+                    self.escape_yaw = self._wood_escape_heading(pos_now, cur_yaw)
                     delta = (self.escape_yaw - cur_yaw + 180.0) % 360.0 - 180.0
                     turn_amt = max(-12, min(12, int(round(delta / 15.0))))
                     if turn_amt:
@@ -2240,7 +2360,10 @@ class Agent:
 
             # 等待工作台被识别期间仍要补料：木板/木棍不依赖台子，必须放在
             # tbl_wait 之前，否则“放台后 60 步只走不补料”（P1-03）。
-            if log_n >= 1 and planks < 9 and "planks" in craftable:
+            plank_target = 9
+            if self.scored_full and self.table_placed:
+                plank_target = 3 + (2 if sticks < 2 else 0)
+            if log_n >= 1 and planks < plank_target and "planks" in craftable:
                 return craft_action(observation, "planks")
             if sticks < 2 and planks >= 2 and "stick" in craftable:
                 return craft_action(observation, "stick")
@@ -2286,6 +2409,10 @@ class Agent:
                     return self.turn(observation, amount=3)
                 return self.walk(observation, forward=1)
 
+            if self.scored_full:
+                action = self._probe_collected_trunk(observation)
+                if action is not None:
+                    return action
             # Detect a blocked approach even when visual steering preempts nav_step.
             if self.fast_stone:
                 pos = self._p(observation)
@@ -2312,21 +2439,28 @@ class Agent:
         if "iron_pickaxe" in craftable:
             return craft_action(observation, "iron_pickaxe")
 
-        # 拿完木镐后（C木已锁定）：
-        # 1) 备足 >=8 根木棍（石镐#1用2 + 石镐#2用2 + 火把用1 + 铁镐用2 = 7根，留余量1根，且有 slot 0 燃料保护绝不被熔炉烧！）；
-        # 2) 再留 1 块普通 log 专供熔炉烧木炭，100% 稳拿 side=5/5 支线满分。
+        # 两把石镐、火把和铁镐共需 7 根木棍，木棍配方每次产出 4 根。
         if self.scored_full and wpick >= 1 and spick == 0 and furnace == 0:
-            if sticks < 8 and planks >= 2 and "stick" in craftable:
+            need_charcoal = not self.coal_seen and not self.torch_seen
+            min_sticks = 7 if not self.torch_seen else 6
+            if sticks < min_sticks and "stick" in craftable:
                 return craft_action(observation, "stick")
-            if sticks < 8 and planks < 2 and counts.get("log", 0) >= 1 and "planks" in craftable:
+            logs = counts.get("log", 0)
+            if sticks < min_sticks and "planks" in craftable:
                 return craft_action(observation, "planks")
             if not self.carry_reclaim_done_wood:
                 reclaim = self._reclaim_table_into_bag(observation, tables, "wood")
                 if reclaim is not None:
                     return reclaim
-            need_kit = (sticks < 8) or (not self.coal_seen and counts.get("log", 0) < 1)
-            if need_kit and self._near_surface(observation) and self.charcoal_log_steps < 160:
+            need_kit = sticks < min_sticks or (need_charcoal and logs < 1)
+            if need_kit and self._near_surface(observation) and self.charcoal_log_steps < 230:
                 self.charcoal_log_steps += 1
+                # seek_and_break schedules a pickup when its log breaks. Keep
+                # that pickup active here just as we do before the wooden pickaxe.
+                if self.pickup_steps > 0:
+                    action = self._pickup_step(observation)
+                    if action is not None:
+                        return action
                 action, _ = self.seek_and_break(observation, LOG_BLOCKS, "wood", up_scan=True)
                 return action
 
@@ -2367,8 +2501,12 @@ class Agent:
                                                 up_scan=True)
                 return action
 
+        # Once the iron batch is secured, reserve the bench and sticks for the
+        # final pickaxe even if the current stone pick is nearly broken.
+        iron_batch_ready = counts.get("iron_ore", 0) + counts.get("iron_ingot", 0) >= 3
         if (spick >= 1 and furnace == 0 and stone_durability is not None
-                and stone_durability <= 35 and cobble >= 3):
+                and stone_durability <= 35 and cobble >= 3
+                and not (self.scored_full and (self.furnace_placed or iron_batch_ready))):
             if "stone_pickaxe" in craftable:
                 return craft_action(observation, "stone_pickaxe")
             replacement = self._table_step(observation, counts, slots, craftable)
@@ -2380,7 +2518,7 @@ class Agent:
         # ===== 石器阶段 =====
         # 目标：cobblestone×3 → stone_pickaxe；再 cobblestone×8 → furnace
         # 关键：石头在地下，必须「向下挖」；且挖石头前要手持镐子。
-        if spick == 0 or not furnace_ready:
+        if not furnace_ready or (spick == 0 and not self.scored_full):
             need = 3 if spick == 0 else 8
             pick_name = self._best_pick(counts) or (
                 "wooden_pickaxe" if spick == 0 else "stone_pickaxe")
@@ -2512,7 +2650,7 @@ class Agent:
         ingots = counts.get("iron_ingot", 0)
         if self.last_raw_iron is not None and raw_iron > self.last_raw_iron:
             if raw_iron + ingots < 3:
-                self.iron_vein_scan = 18
+                self.iron_vein_scan = IRON_VEIN_SCAN_STEPS
                 self.log("iron vein found (total=%d) -> scan adjacent blocks" % (raw_iron + ingots))
         if raw_iron + ingots >= 3:
             self.iron_vein_scan = 0
@@ -2535,12 +2673,15 @@ class Agent:
         )
         if (self.scored_full and raw_iron + ingots < 3 and counts.get("iron_pickaxe", 0) == 0
                 and need_spare_spick and cobble >= 3):
-            if "stone_pickaxe" in craftable:
+            # A replacement consumes two sticks. Keep two for the iron pickaxe.
+            if sticks < 4 and "stick" in craftable:
+                return craft_action(observation, "stick")
+            if sticks < 4 and counts.get("log", 0) and "planks" in craftable:
+                return craft_action(observation, "planks")
+            if sticks >= 4 and "stone_pickaxe" in craftable:
                 self.carry_reclaim_done_stone = False
                 return craft_action(observation, "stone_pickaxe")
-            if sticks < 5 and planks >= 2 and "stick" in craftable:
-                return craft_action(observation, "stick")
-            if sticks >= 2 and (tables >= 1 or (spick == 0 and planks >= 4)):
+            if sticks >= 4 and (tables >= 1 or (spick == 0 and planks >= 4)):
                 tbl = self._table_step(observation, counts, slots, craftable)
                 if tbl is not None:
                     return tbl
@@ -2629,22 +2770,21 @@ class Agent:
                     self.ore_key = cur_hit_key
                     self.ore_hits = 1
                 if raw_iron + ingots < 3:
-                    self.iron_vein_scan = max(self.iron_vein_scan, 18)
+                    self.iron_vein_scan = IRON_VEIN_SCAN_STEPS
                 action, _ = self.seek_and_break(observation, IRON_BLOCKS, "iron_ore", explore=True)
                 return action
             self.ore_key = None
             self.ore_hits = 0
-            # 刚挖到铁矿且未凑齐 3 块 -> 原地 3 档俯仰 x 6 方向吃光整条 2x2x2 铁矿脉！
             if self.iron_vein_scan > 0 and raw_iron + ingots < 3:
+                index = IRON_VEIN_SCAN_STEPS - self.iron_vein_scan
+                target_pitch = IRON_VEIN_PITCHES[index // IRON_VEIN_HEADINGS]
+                aim = self.aim_pitch(observation, target_pitch)
+                if aim[3] != 12:
+                    return aim
                 self.iron_vein_scan -= 1
-                pitches = (0, 35, -35)
-                target_p = pitches[(self.iron_vein_scan // 6) % 3]
-                cur_p = float((observation.get("orientation") or {}).get("pitch", 0.0))
-                if self.iron_vein_scan % 6 == 5 and abs(cur_p - target_p) > 10.0:
-                    return self.aim_pitch(observation, target_p)
-                return self.turn(observation, amount=4)
+                return self.turn(observation, amount=3)
             cur_y = math.floor(self._p(observation)[1] + 0.05)
-            if (self.furnace_placed and self.furnace_pos is not None) or (self.scored_full and cur_y <= 14):
+            if (self.furnace_placed and self.furnace_pos is not None) or (self.scored_full and cur_y <= IRON_TUNNEL_LEVEL):
                 # 真正笔直向外掘进的 2 格高鱼骨矿道：彻底消除每 104 步转 90 度原地绕小圈！
                 hit_name = cur_hit_name.lower()
                 if hit_name in ("furnace", "crafting_table") or _is_any(hit_name, LIQUID_BLOCKS + UNBREAKABLE_BLOCKS):
@@ -2731,7 +2871,10 @@ class Agent:
                     return self.turn(observation, amount=-4)
                 self.iron_tunnel_phase = "head"
                 return self.aim_pitch(observation, 0)
-            # 垂直下挖 Y=58..15 期间每下探 3 格花 5 步四向平视扫墙，将竖井探矿视野扩大 5 倍！
+            # Switch to supported steps before entering deeper cave levels.
+            if self.scored_full and IRON_TUNNEL_LEVEL < cur_y <= 44 and not self.furnace_placed:
+                return self._iron_stair_step(observation)
+            # Check the walls during the upper shaft descent.
             if self.scored_full and not self.furnace_placed:
                 if self.iron_wall_scan_steps > 0:
                     self.iron_wall_scan_steps -= 1

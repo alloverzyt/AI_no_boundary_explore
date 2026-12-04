@@ -20,6 +20,14 @@ python scripts/practice_runner.py validate --stage stone-tools --output .practic
 
 单独打包或复用已有包时参阅 `package --help` 和 `run --help`。[练习入口](scripts/practice_runner.py)
 
+可对多次铁器实跑统一设定验收门槛（每局都须有官方分数，并与可信事件重放吻合；不取均值、不四舍五入）：
+
+```text
+python scripts/score_report.py --min-score 90 .practice/iron-01 .practice/iron-02 .practice/iron-03
+```
+
+在同一公开种子上多跑只能验证复现性，不能替代跨种子或正式场景验证。历史单局 90.0567 分及计分拆解见[成绩记录](<review/SCORE_OPTIMIZATION_2026-12-02.md#L77-L81>)，后续复跑见[稳定性记录](<review/SCORE_STABILITY_2026-12-04.md>)。
+
 ## 已验收基线
 
 | 官方场景 | 种子 | 步数 | 达成 |

@@ -17,15 +17,7 @@ DEV_ZIP = ROOT / "比赛资料库/02_比赛信息整理/官方资料存档/下�
 
 
 def _load_official_score_class():
-    # Prefer an already extracted developer package; otherwise load read-only from the official ZIP.
-    candidates = [
-        ROOT / "practice-package" / "evaluation_adapters" / "pdf_scoring.py",
-    ]
-    for path in candidates:
-        if path.is_file():
-            namespace = {}
-            exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)
-            return namespace["Score"]
+    # Always replay the read-only reference ZIP, not a mutable extraction.
     with zipfile.ZipFile(DEV_ZIP) as archive:
         member = next(n for n in archive.namelist() if n.endswith("evaluation_adapters/pdf_scoring.py"))
         source = archive.read(member).decode("utf-8")
@@ -88,19 +80,43 @@ def format_breakdown(label: str, scoring: dict) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="+", type=Path, help="world-*/result.json or directory containing it")
+    parser.add_argument("--min-score", type=float,
+                        help="fail unless every run has matching official and replayed scores at or above this value")
     args = parser.parse_args(argv)
+    if args.min_score is not None and not 0 <= args.min_score <= 100:
+        parser.error("--min-score must be between 0 and 100")
+    failed = False
+    seen = set()
     for target in args.results:
-        path = target if target.is_file() else next(target.glob("world-*/result.json"))
-        episode, replayed = load_result_score(path)
-        scoring = episode.get("scoring") or replayed
-        if not scoring:
-            print(f"{path}: no full-mode scoring available", file=sys.stderr)
-            return 1
-        print(format_breakdown(str(path), scoring))
-        if replayed and episode.get("scoring"):
-            match = abs(replayed["score"] - episode["scoring"]["score"]) < 1e-12
-            print(f"  官方 pdf_scoring.py 重放复核一致: {match}")
-    return 0
+        paths = [target] if target.is_file() else sorted(target.glob("world-*/result.json"))
+        if len(paths) != 1:
+            print(f"{target}: expected one result.json, found {len(paths)}", file=sys.stderr)
+            failed = True
+            continue
+        path = paths[0].resolve()
+        if path in seen:
+            print(f"{path}: duplicate result", file=sys.stderr)
+            failed = True
+            continue
+        seen.add(path)
+        try:
+            episode, replayed = load_result_score(path)
+            official = episode.get("scoring")
+            scoring = official or replayed
+            if not scoring:
+                raise ValueError("no full-mode scoring available")
+            print(format_breakdown(str(path), scoring))
+            match = False
+            if replayed and official:
+                match = abs(replayed["score"] - official["score"]) < 1e-12
+                print(f"  官方 pdf_scoring.py 重放复核一致: {match}")
+            if args.min_score is not None and (not match or not scoring["score"] >= args.min_score):
+                print(f"{path}: score gate failed (needs verified score >= {args.min_score:g})", file=sys.stderr)
+                failed = True
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            print(f"{path}: {error}", file=sys.stderr)
+            failed = True
+    return int(failed)
 
 
 if __name__ == "__main__":

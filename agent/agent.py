@@ -220,6 +220,8 @@ class Agent:
         self.iron_tunnel_phase = "head"
         self.iron_tunnel_steps = 0
         self.iron_tunnel_moves = 0
+        self.iron_level_search_steps = 0
+        self.iron_search_level = IRON_TUNNEL_LEVEL
         self.iron_vein_scan = 0
         self.last_raw_iron = None
         self.ore_key = None
@@ -235,6 +237,7 @@ class Agent:
         self.torch_pending = False
         self.torch_confirm_wait = 0
         self.torch_fail = 0
+        self.torch_place_steps = 0
         self.charcoal_log_steps = 0
         if not STABLE and planner:
             self.planner = planner.make_planner(getattr(self, "config", {}))
@@ -961,31 +964,46 @@ class Agent:
         if getattr(self, "torch_pending", False):
             return self.noop(obs)
         # 1) 已有火把 -> 低头 pitch=90 对脚下实心块顶面（>=0.9 格）放置，优先于 iron_pickaxe 终止。
-        if counts.get("torch", 0) >= 1 and self.torch_fail < 6:
+        if counts.get("torch", 0) >= 1 and self.torch_fail < 6 and self.torch_place_steps < 24:
             torch_slot = slots.get("torch")
             if torch_slot is not None:
+                self.torch_place_steps += 1
                 hit = self.hit(obs)
                 pitch = float((obs.get("orientation") or {}).get("pitch", 0.0))
                 hdist = hit.get("block_distance")
-                if self.torch_fail == 0 and pitch < 75:
+                if self.torch_fail == 0 and self.torch_place_steps == 1 and pitch < 75:
                     return self.aim_pitch(obs, 90)
-                if self.torch_fail > 0 and self.torch_fail % 2 == 1 and pitch > 60:
-                    return self.aim_pitch(obs, 35)
-                if self.torch_fail >= 2 and self.torch_fail % 2 == 0 and pitch < 70:
-                    return self.turn(obs, amount=6)
-                if self._solid_mine_target(hit) and hdist is not None and float(hdist) >= 0.9:
+                last = obs.get("last_action") or {}
+                last_action = last.get("action") if isinstance(last, dict) else None
+                if self.torch_fail and isinstance(last_action, list) and last_action[5:6] == [6]:
+                    aim = self.aim_pitch(obs, 45 if pitch >= 70 else 90)
+                    aim[4] = 18
+                    return aim
+                if self._solid_mine_target(hit) and hdist is not None and 0.9 <= float(hdist) <= REACH:
                     self.torch_pending = True
                     self.torch_confirm_wait = 0
                     self.log("side quest: place torch slot=%d" % torch_slot)
                     action = slot_action(obs, "place", torch_slot)
                     action[3] = 12
                     return action
-                if pitch < 75:
+                # Changing yaw while looking straight down cannot expose new
+                # support. Look at nearby walls as well, without moving blind.
+                if pitch >= 70:
+                    return self.aim_pitch(obs, 45)
+                if self.torch_place_steps % 4 == 0:
                     return self.aim_pitch(obs, 90)
                 return self.turn(obs, amount=6)
         # 2) 已有煤/木炭且未做过火把 -> 在冶炼铁锭前先做火把（+1 分），防止煤被熔炉烧掉。
         if counts.get("coal", 0) >= 1 and not self.torch_seen:
             if "torch" in craftable:
+                # Don't trade an already craftable iron pickaxe for one point
+                # if there is no material to replace its final two sticks.
+                if "iron_pickaxe" in craftable and counts.get("stick", 0) <= 2:
+                    if "stick" in craftable:
+                        return craft_action(obs, "stick")
+                    if "planks" in craftable:
+                        return craft_action(obs, "planks")
+                    return None
                 self.log("side quest: craft torch")
                 return craft_action(obs, "torch")
             if counts.get("stick", 0) < 1 and counts.get("planks", 0) >= 2 and "stick" in craftable:
@@ -2452,14 +2470,23 @@ class Agent:
             min_sticks = 7 if not self.torch_seen else 6
             if sticks < min_sticks and "stick" in craftable:
                 return craft_action(observation, "stick")
+            # Use existing surplus only: bank a third pick's handles without
+            # another tree trip or consuming the last plank/charcoal log.
+            if tables >= 1 and sticks < 10 and planks >= 3 and "stick" in craftable:
+                return craft_action(observation, "stick")
             logs = counts.get("log", 0)
-            if sticks < min_sticks and "planks" in craftable:
+            # If six sticks already cover the first stone pick, torch and
+            # final iron pick, hold the only charcoal input rather than trade
+            # five side points for an optional replacement. Fuel must be separate.
+            keep_charcoal_log = (need_charcoal and logs == 1 and sticks >= 6
+                                 and (counts.get("log2", 0) > 0 or planks > 0))
+            if sticks < min_sticks and "planks" in craftable and not keep_charcoal_log:
                 return craft_action(observation, "planks")
             if not self.carry_reclaim_done_wood:
                 reclaim = self._reclaim_table_into_bag(observation, tables, "wood")
                 if reclaim is not None:
                     return reclaim
-            need_kit = sticks < min_sticks or (need_charcoal and logs < 1)
+            need_kit = (sticks < min_sticks and not keep_charcoal_log) or (need_charcoal and logs < 1)
             if need_kit and self._near_surface(observation) and self.charcoal_log_steps < 230:
                 self.charcoal_log_steps += 1
                 # seek_and_break schedules a pickup when its log breaks. Keep
@@ -2555,6 +2582,7 @@ class Agent:
                     and target[1] - self._p(observation)[1] >= 1.2):
                 return self._furnace_return_step(observation)
             if (has_materials and target is not None and self.tbl_wait < 60
+                    and (tables == 0 or not self.scored_full)
                     and (self.alcove_table_pos is not None
                          or (hit.get("traced_block_y") is not None
                              and self._near_table(observation)))):
@@ -2672,10 +2700,12 @@ class Agent:
         self.last_raw_iron = raw_iron
         # 做完熔炉后先补足木棍并把脚边刚用完的工作台回收带去深铁层（不改动木制/石器主干）。
         if (self.scored_full and (furnace >= 1 or self.furnace_placed)
-                and raw_iron == 0 and ingots < 3 and not self.carry_reclaim_done_stone):
+                and raw_iron + ingots < 3 and not self.carry_reclaim_done_stone):
             if sticks < 10 and planks >= 2 and "stick" in craftable:
                 return craft_action(observation, "stick")
-            if spick < 2 and cobble >= 3 and sticks >= 9 and "stone_pickaxe" in craftable:
+            # A backup costs two sticks; still leave two for iron, one for
+            # the torch, and one for contingency. Only craft at an existing bench.
+            if spick == 1 and cobble >= 3 and sticks >= 6 and "stone_pickaxe" in craftable:
                 return craft_action(observation, "stone_pickaxe")
             reclaim = self._reclaim_table_into_bag(observation, tables, "stone")
             if reclaim is not None:
@@ -2799,7 +2829,20 @@ class Agent:
                 self.iron_vein_scan -= 1
                 return self.turn(observation, amount=3)
             cur_y = math.floor(self._p(observation)[1] + 0.05)
-            if (self.furnace_placed and self.furnace_pos is not None) or (self.scored_full and cur_y <= IRON_TUNNEL_LEVEL):
+            if self.scored_full and not self.furnace_placed and cur_y <= 44:
+                if cur_y <= self.iron_search_level:
+                    self.iron_level_search_steps += 1
+                    if self.iron_level_search_steps > 750 and self.iron_search_level > 16:
+                        self.iron_search_level = max(16, min(cur_y, self.iron_search_level) - 12)
+                        self.iron_level_search_steps = 0
+                        self.iron_stair = None
+                        self.iron_tunnel_anchor = None
+                        self.iron_tunnel_moves = self.iron_tunnel_steps = self.iron_tunnel_stall = 0
+                        self.iron_tunnel_phase = "head"
+                        self.log("iron search: switching to level %d" % self.iron_search_level)
+                if cur_y > self.iron_search_level:
+                    return self._iron_stair_step(observation)
+            if (self.furnace_placed and self.furnace_pos is not None) or (self.scored_full and cur_y <= self.iron_search_level):
                 # 真正笔直向外掘进的 2 格高鱼骨矿道：彻底消除每 104 步转 90 度原地绕小圈！
                 hit_name = cur_hit_name.lower()
                 if hit_name in ("furnace", "crafting_table") or _is_any(hit_name, LIQUID_BLOCKS + UNBREAKABLE_BLOCKS):
@@ -2886,9 +2929,6 @@ class Agent:
                     return self.turn(observation, amount=-4)
                 self.iron_tunnel_phase = "head"
                 return self.aim_pitch(observation, 0)
-            # Switch to supported steps before entering deeper cave levels.
-            if self.scored_full and IRON_TUNNEL_LEVEL < cur_y <= 44 and not self.furnace_placed:
-                return self._iron_stair_step(observation)
             # Check the walls during the upper shaft descent.
             if self.scored_full and not self.furnace_placed:
                 if self.iron_wall_scan_steps > 0:
@@ -2921,6 +2961,8 @@ class Agent:
             action = self._table_step(observation, counts, slots, craftable)
             if action is not None:
                 return action
+            if self.scored_full and tables == 0 and self.table_pos is not None:
+                return self._furnace_return_step(observation)
             return self.walk_policy(observation)
 
         self.log("IRON PICKAXE!")

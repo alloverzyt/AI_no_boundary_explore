@@ -1,6 +1,8 @@
 """Offline regression tests for scripts/score_report.py against official PDF rules."""
+import io
 import json
 import sys
+from contextlib import redirect_stderr, redirect_stdout
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +32,24 @@ class ScoreReportTests(unittest.TestCase):
             self.assertEqual(result["side"], 5)
             self.assertEqual(result["checkpoints"], {"wood": 1, "stone": 2, "iron": 4})
             self.assertGreater(result["score"], 99.0)
+
+    def test_score_gate_requires_all_runs_to_pass_without_rounding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = root / "world-demo" / "result.json"
+            steps = result.parent / "evidence" / "1" / "steps.jsonl"
+            steps.parent.mkdir(parents=True)
+            steps.write_text(json.dumps({"confirmed": {"items": ["iron_pickaxe"]}}) + "\n",
+                             encoding="utf-8")
+            official = score_report.score_from_steps(steps)
+            result.write_text(json.dumps({"episodes": [{"scoring": official}]}), encoding="utf-8")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(score_report.main(["--min-score", str(official["score"]), str(root)]), 0)
+                self.assertEqual(score_report.main(["--min-score", str(official["score"] + 0.001), str(root)]), 1)
+                self.assertEqual(score_report.main(["--min-score", "0", str(root), str(result)]), 1)
+                self.assertEqual(score_report.main(["--min-score", "0", str(root), str(root / "missing")]), 1)
+                steps.unlink()
+                self.assertEqual(score_report.main(["--min-score", "0", str(root)]), 1)
 
 
 if __name__ == "__main__":

@@ -62,7 +62,7 @@ class ScoredOptimizationTests(unittest.TestCase):
         self.assertCraft(a1, "coal")
 
         inv2 = [row("stone_pickaxe", 1, 0, True), row("coal", 1, 1),
-                row("stick", 2, 3), row("iron_ingot", 3, 4)]
+                row("stick", 3, 3), row("iron_ingot", 3, 4)]
         a2 = self.agent.act(obs(inv2, ["torch", "iron_pickaxe"], block="stone", distance=1.6, pitch=90))
         self.assertCraft(a2, "torch")
 
@@ -80,6 +80,43 @@ class ScoredOptimizationTests(unittest.TestCase):
         self.assertTrue(self.agent.torch_placed)
         self.assertCraft(a4, "iron_pickaxe")
 
+    def test_torch_without_support_yields_to_iron_pickaxe(self):
+        inv = [row("stone_pickaxe", 1, 0), row("torch", 4, 1),
+               row("stick", 2, 2), row("iron_ingot", 3, 3)]
+        frame = obs(inv, ["iron_pickaxe"], pitch=90)
+        self.assertLess(self.agent.act(frame)[3], 12)  # Look for wall support.
+        for _ in range(23):
+            self.assertEqual(self.agent.act(frame)[5], 0)
+        self.assertCraft(self.agent.act(frame), "iron_pickaxe")
+        self.assertFalse(self.agent.torch_pending)
+
+    def test_torch_failed_placement_changes_surface_before_retrying(self):
+        inv = [row("stone_pickaxe", 1, 0), row("torch", 4, 1), row("stick", 2, 2)]
+        frame = obs(inv, block="stone", distance=1.6, pitch=90)
+        placement = self.agent.act(frame)
+        self.assertEqual(placement[5], 6)
+        failed = obs(inv, block="stone", distance=1.6, pitch=90,
+                     last_action={"action": placement, "inventory_delta": {}})
+        recovery = self.agent.act(failed)
+        self.assertEqual(recovery[5], 0)
+        self.assertNotEqual(recovery[3:5], [12, 12])
+        self.assertEqual(self.agent.torch_fail, 1)
+
+    def test_torch_does_not_spend_last_iron_pickaxe_sticks(self):
+        inv = [row("stone_pickaxe", 1, 0), row("coal", 1, 1),
+               row("stick", 2, 2), row("iron_ingot", 3, 3)]
+        self.assertCraft(self.agent.act(obs(inv, ["torch", "iron_pickaxe"])), "iron_pickaxe")
+        self.assertCraft(self.agent.act(obs(inv + [row("planks", 2, 4)],
+                                           ["torch", "iron_pickaxe", "stick"])), "stick")
+
+    def test_surface_kit_uses_surplus_planks_without_spending_fuel(self):
+        inv = [row("wooden_pickaxe", 1, 0, True), row("stick", 9, 1),
+               row("crafting_table", 1, 2), row("log", 1, 3)]
+        safe = obs(inv + [row("planks", 3, 4)], ["stick", "planks"], position=(0.5, 68.0, 0.5))
+        self.assertCraft(self.agent.act(safe), "stick")
+        tight = obs(inv + [row("planks", 2, 4)], ["stick", "planks"], position=(0.5, 68.0, 0.5))
+        self.assertNotEqual(self.agent.act(tight)[5], 4)
+
     def test_furnace_alcove_skips_crafting_table_cell(self):
         self.agent.alcove_table_pos = (0, 50, 1)
         self.agent.table_pos = (0, 50, 1)
@@ -89,6 +126,22 @@ class ScoredOptimizationTests(unittest.TestCase):
         action = self.agent.act(frame)
         self.assertNotEqual(action[5], 6)
         self.assertNotEqual(action[4], 12)
+
+    def test_partial_iron_batch_still_reclaims_bench_after_replacement(self):
+        inv = [row("stone_pickaxe", 2, 0, True), row("furnace", 1, 1),
+               row("iron_ore", 1, 2), row("stick", 5, 3)]
+        frame = obs(inv, block="crafting_table", distance=1.5, traced=(0, 50, 1))
+        self.assertEqual(self.agent.act(frame)[5], 3)
+        self.assertEqual(self.agent.carry_reclaim_stage, "stone")
+
+    def test_iron_batch_returns_to_known_bench_if_none_carried(self):
+        self.agent.table_pos = (0, 50, 5)
+        self.agent.furnace_placed = True
+        inv = [row("stone_pickaxe", 1, 0, True), row("iron_ingot", 3, 1), row("stick", 5, 2)]
+        frame = obs(inv, yaw=90)
+        with patch.object(self.agent, "_furnace_return_step", wraps=self.agent._furnace_return_step) as ret:
+            self.agent.act(frame)
+            ret.assert_called_once_with(frame)
 
     def test_scored_iron_search_keeps_furnace_portable_for_partial_batch(self):
         inv = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 1),
@@ -176,6 +229,19 @@ class ScoredOptimizationTests(unittest.TestCase):
         turns = [self.agent.act(frame) for _ in range(45)]
         self.assertTrue(any(a[4] == 18 for a in turns))
 
+    def test_scored_furnace_uses_carried_table_instead_of_climbing_to_old_alcove(self):
+        self.agent.table_pos = self.agent.alcove_table_pos = (0, 58, 1)
+        self.agent.table_placed = True
+        inv = [row("stone_pickaxe", 1, 0, True), row("crafting_table", 1, 1),
+               row("cobblestone", 8, 2), row("dirt", 8, 3)]
+        frame = obs(inv, block="stone", distance=1.6, pitch=90,
+                    position=(0.5, 50.0, 0.5), traced=(0, 49, 0))
+        with patch.object(self.agent, "_table_alcove_step", wraps=self.agent._table_alcove_step) as alcove:
+            self.agent.act(frame)
+            alcove.assert_called_once_with(frame, 1)
+        self.assertIsNone(self.agent.pillar)
+        self.assertEqual(self.agent.tbl_wait, 0)
+
     def test_two_block_deep_pit_triggers_pillar_climb_to_table(self):
         self.agent.table_pos = (0, 64, 0)
         inv = [row("stone_pickaxe", 1, 0, True), row("cobblestone", 8, 1), row("dirt", 5, 2)]
@@ -248,6 +314,13 @@ class ScoredOptimizationTests(unittest.TestCase):
         frame = obs(inv, ["planks"], position=(0.5, 68.0, 0.5))
         self.assertCraft(self.agent.act(frame), "planks")
 
+    def test_six_sticks_hold_last_charcoal_log_when_spare_fuel_is_available(self):
+        inv = [row("wooden_pickaxe", 1, 0, True), row("stick", 6, 1),
+               row("crafting_table", 1, 2), row("log", 1, 3), row("log2", 1, 4)]
+        frame = obs(inv, ["planks"], position=(0.5, 68.0, 0.5))
+        self.assertNotEqual(self.agent.act(frame)[5], 4)
+        self.assertEqual(self.agent.charcoal_log_steps, 0)
+
     def test_charcoal_kit_keeps_last_log_with_enough_sticks(self):
         inv = [row("wooden_pickaxe", 1, 0, True), row("stick", 7, 1),
                row("crafting_table", 1, 2), row("log", 1, 3)]
@@ -299,6 +372,17 @@ class ScoredOptimizationTests(unittest.TestCase):
                         position=(0.5, 40.0, 0.5), traced=(0, 41, 1))
             self.assertEqual(self.agent.act(frame)[5], 3)
             self.assertEqual(stairs.call_count, 1)
+
+    def test_iron_search_descends_after_bounded_unproductive_tunneling(self):
+        self.agent.carry_reclaim_done_stone = True
+        self.agent.iron_level_search_steps = 750
+        inv = [row("stone_pickaxe", 1, 0, True), row("furnace", 1, 1)]
+        frame = obs(inv, position=(0.5, 40.0, 0.5))
+        with patch.object(self.agent, "_iron_stair_step", wraps=self.agent._iron_stair_step) as stairs:
+            self.agent.act(frame)
+            stairs.assert_called_once_with(frame)
+        self.assertEqual(self.agent.iron_search_level, 28)
+        self.assertEqual(self.agent.iron_level_search_steps, 0)
 
     def test_iron_stair_requires_solid_support_before_walking(self):
         position = (0.5, 44.0, 0.5)
@@ -373,6 +457,7 @@ class ScoredOptimizationTests(unittest.TestCase):
         self.agent.torch_placed = True
         self.agent.torch_pending = True
         self.agent.torch_fail = 4
+        self.agent.torch_place_steps = 20
         self.agent.charcoal_log_steps = 50
         self.agent.gravel_hits = 25
         self.agent.reset(IRON_AGE_GOALS)
@@ -381,6 +466,7 @@ class ScoredOptimizationTests(unittest.TestCase):
         self.assertFalse(self.agent.torch_placed)
         self.assertFalse(self.agent.torch_pending)
         self.assertEqual(self.agent.torch_fail, 0)
+        self.assertEqual(self.agent.torch_place_steps, 0)
         self.assertEqual(self.agent.charcoal_log_steps, 0)
         self.assertEqual(self.agent.gravel_hits, 0)
 

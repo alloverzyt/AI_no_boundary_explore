@@ -186,6 +186,7 @@ class Agent:
         self.pickup_steps = 0
         self._pickup_base_log = 0
         self.pickup_target = None
+        self.recent_log_drop = None
         self.pickup_last_pos = None
         self.pickup_stall = 0
         self.pickup_blocked = 0
@@ -653,6 +654,8 @@ class Agent:
         self._pickup_base_log = (counts.get("log", 0) + counts.get("log2", 0)
                                  + counts.get("wood", 0))
         self.pickup_target = getattr(self, "wood_key", None)
+        if self.pickup_target is not None and all(v is not None for v in self.pickup_target):
+            self.recent_log_drop = (self.pickup_target, self.ticks)
         self.pickup_last_pos = None
         self.pickup_stall = 0
         self.pickup_blocked = 0
@@ -1283,6 +1286,17 @@ class Agent:
             self.furnace_prep_steps = 0
             self.furnace_return_steps = 0
             return None
+        # In scored runs, recover a known nearby table before spending four
+        # planks on a replacement. The distance bound keeps the operation
+        # local and lets the existing bounded return path handle distant tables.
+        if (getattr(self, "scored_full", False)
+                and tables == 0
+                and not getattr(self, "carry_reclaim_done_furnace", False)):
+            target = self.alcove_table_pos or self.table_pos
+            if target is not None and math.dist(self._p(obs), target) <= 6.0:
+                reclaim = self._reclaim_table_into_bag(obs, tables, "furnace")
+                if reclaim is not None:
+                    return reclaim
         if "crafting_table" in craftable and planks >= 4:
             self.table_fail = 0
             self.furnace_prep_steps = 0
@@ -1294,13 +1308,6 @@ class Agent:
         if log_n >= 1 and planks < 4 and "planks" in craftable and not reserve_charcoal:
             self.log("furnace readiness: craft planks")
             return craft_action(obs, "planks")
-        # 完整计分局：工作台就在脚边（<=6 格）时，直接 40 步回收进背包带下井，绝不跑离原台去找树！
-        if getattr(self, "scored_full", False) and not getattr(self, "carry_reclaim_done_furnace", False):
-            target = self.alcove_table_pos or self.table_pos
-            if target is not None and math.dist(self._p(obs), target) <= 6.0:
-                reclaim = self._reclaim_table_into_bag(obs, tables, "furnace")
-                if reclaim is not None:
-                    return reclaim
         if self.furnace_prep_steps >= FURNACE_PREP_LIMIT:
             return None
         if self._near_surface(obs):
@@ -2224,7 +2231,14 @@ class Agent:
                 self.wood_explored_cells.add(self._wood_exploration_cell(pos_now[0], pos_now[2]))
             normal_logs = counts.get("log", 0)
             if self.scored_full and normal_logs > self.last_normal_log_count:
-                trunk = self.pickup_target or self.wood_key
+                trunk = self.pickup_target
+                if trunk is None and self.recent_log_drop is not None:
+                    point, drop_tick = self.recent_log_drop
+                    # Items from higher blocks can land after the initial
+                    # pickup approach has already finished.
+                    if self.ticks - drop_tick <= 45 and self._yaw_to_point(pos_now, point)[1] <= 2.5:
+                        trunk = point
+                trunk = trunk or self.wood_key
                 if trunk is not None and all(value is not None for value in trunk):
                     tx, ty, tz = trunk
                     self.trunk_probes = [(tx, ty + offset, tz) for offset in (1, 2, -1)]
@@ -2352,6 +2366,13 @@ class Agent:
                 slot = slots.get("crafting_table")
                 if slot is None:
                     return self.noop(observation)
+                # Remember reachable timber seen while turning to place the bench.
+                # The next surface supply trip can start here after bench recovery.
+                if self.scored_full and _is_any(hit.get("block_name"), LOG_BLOCKS):
+                    key = self._block_key(hit)
+                    if (key and None not in key and hit.get("block_distance") is not None
+                            and hit["block_distance"] <= REACH):
+                        self.charcoal_trunk = key
                 # Aim at a support one level below our feet so the table lands
                 # on our level. A table on top of a ledge can be visible but
                 # outside the crafting mask, even at less than one block away.
@@ -2487,7 +2508,13 @@ class Agent:
                 if reclaim is not None:
                     return reclaim
             need_kit = (sticks < min_sticks and not keep_charcoal_log) or (need_charcoal and logs < 1)
-            if need_kit and self._near_surface(observation) and self.charcoal_log_steps < 230:
+            # On a fast opening, finish the current harvest or pickup before
+            # descending. The extra budget cannot fund open-ended exploration.
+            finishing_harvest = self.pickup_steps > 0 or (
+                self.wood_hits > 0 and self.wood_key == self._block_key(hit)
+                and _is_any(hit.get("block_name"), LOG_BLOCKS))
+            kit_limit = 320 if self.ticks < 1400 and finishing_harvest else 230
+            if need_kit and self._near_surface(observation) and self.charcoal_log_steps < kit_limit:
                 self.charcoal_log_steps += 1
                 # seek_and_break schedules a pickup when its log breaks. Keep
                 # that pickup active here just as we do before the wooden pickaxe.

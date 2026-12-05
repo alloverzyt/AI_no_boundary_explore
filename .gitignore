@@ -12,6 +12,7 @@ practice-package/
 *-practice-output*/
 agent-*.zip
 agent.zip
+!/agent.zip
 
 # Python
 __pycache__/

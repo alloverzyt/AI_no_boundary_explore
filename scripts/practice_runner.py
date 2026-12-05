@@ -22,7 +22,7 @@ DEV_PACKAGE = ROOT / "比赛资料库/02_比赛信息整理/官方资料存档/�
 DEFAULT_IMAGE = "docker.io/streetartist/uestc-minecraft-controller"
 STAGES = ("woodcraft", "stone-tools", "iron-age")
 OVERLAY = ("agent.py", "action_items.json", "config.json", "minecraft_actions.py",
-           "model_api.py", "planner.py", "vision.py")
+           "model_api.py", "planner.py", "vision.py", "technical-route.md")
 
 EXIT_OK = 0
 EXIT_USAGE = 2

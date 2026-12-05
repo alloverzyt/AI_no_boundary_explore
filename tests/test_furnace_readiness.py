@@ -59,6 +59,27 @@ class FurnaceReadinessTests(unittest.TestCase):
         self.agent.reset([])
         self.agent.spare_table = True
 
+    def test_scored_reclaims_known_nearby_table_before_crafting_replacement(self):
+        self.agent.reset(["wooden_pickaxe", "cobblestone", "stone_pickaxe", "furnace", "iron_pickaxe"])
+        self.agent.scored_full = True
+        self.agent.table_pos = (0, 64, 1)
+        inventory = [row("stone_pickaxe", 1, 0, True), row("planks", 4, 2)]
+        frame = obs(inventory=inventory, craftable=["crafting_table"],
+                    position=(0.5, 64.0, 0.5), block="crafting_table",
+                    distance=1.5, traced=(0, 64, 1))
+        action = self.agent.act(frame)
+        self.assertEqual(action[5], 3)
+        self.assertNotEqual(action[5:7], [4, CRAFT_ITEMS.index("crafting_table")])
+        self.assertEqual(self.agent.carry_reclaim_stage, "furnace")
+
+    def test_tutorial_still_crafts_replacement_table_with_four_planks(self):
+        self.agent.reset([])
+        inventory = [row("stone_pickaxe", 1, 0, True), row("planks", 4, 2)]
+        frame = obs(inventory=inventory, craftable=["crafting_table"],
+                    position=(0.5, 64.0, 0.5))
+        action = self.agent.act(frame)
+        self.assertEqual(action[5:7], [4, CRAFT_ITEMS.index("crafting_table")])
+
     def test_pillar_waits_for_height_then_confirms_landing(self):
         def frame(y, dirt):
             inventory = [row("wooden_pickaxe", 1, 0, True)]

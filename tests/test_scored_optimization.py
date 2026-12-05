@@ -298,6 +298,26 @@ class ScoredOptimizationTests(unittest.TestCase):
                     position=(0.5, 68.0, 0.5), traced=(0, 69, 2))
         self.assertEqual(self.agent.act(frame)[5], 3)
 
+    def test_delayed_log_pickup_retains_trunk_after_approach_ends(self):
+        self.agent.wood_key = (0, 68, 2)
+        self.agent._start_log_pickup(obs())
+        self.agent._clear_pickup()
+        self.agent.ticks += 12
+        inventory = [row("log", 1, 0)]
+        self.assertCraft(self.agent.act(obs(inventory, ["planks"], position=(0.5, 68, 0.5))), "planks")
+        self.assertEqual(self.agent.trunk_probes[0], (0, 69, 2))
+
+    def test_delayed_log_pickup_does_not_retry_stale_or_distant_trunks(self):
+        for point, age in (((0, 68, 2), 60), ((0, 68, 7), 12)):
+            with self.subTest(point=point, age=age):
+                self.agent.reset(IRON_AGE_GOALS)
+                self.agent.wood_key = point
+                self.agent._start_log_pickup(obs())
+                self.agent._clear_pickup()
+                self.agent.ticks += age
+                self.agent.act(obs([row("log")], ["planks"], position=(0.5, 68, 0.5)))
+                self.assertEqual(self.agent.trunk_probes, [])
+
     def test_unknown_trunk_is_not_rejected_by_bark_color(self):
         self.agent.bad_tree_centers = [(30, 30)]
         frame = obs(block="wood", distance=1.5, position=(0.5, 68.0, 0.5),
@@ -342,6 +362,28 @@ class ScoredOptimizationTests(unittest.TestCase):
         turned_away = obs(kit, yaw=90, position=position)
         self.assertEqual(self.agent.act(turned_away)[4], 6)
         self.assertEqual(self.agent.trunk_probes[0], trunk)
+
+    def test_surface_reserve_only_extends_an_early_in_progress_harvest(self):
+        frame = obs([row("wooden_pickaxe", 1, 0, True), row("stick", 6, 1),
+                     row("crafting_table", 1, 2)], block="wood", distance=1.3,
+                    traced=(0, 69, 1), position=(0.5, 68, 0.5))
+        for tick, used, hits, expected in ((900, 230, 20, 231), (900, 230, 0, 230),
+                                            (1500, 230, 20, 230), (900, 320, 20, 320)):
+            with self.subTest(tick=tick, used=used, hits=hits):
+                self.agent.reset(IRON_AGE_GOALS)
+                self.agent.ticks = tick
+                self.agent.charcoal_log_steps = used
+                self.agent.wood_key, self.agent.wood_hits = (0, 69, 1), hits
+                self.agent.act(frame)
+                self.assertEqual(self.agent.charcoal_log_steps, expected)
+
+    def test_kit_remembers_trunk_seen_while_positioning_carried_bench(self):
+        inv = [row("crafting_table", 1, 0), row("planks", 6, 1), row("stick", 4, 2)]
+        trunk = (0, 68, 1)
+        frame = obs(inv, block="wood", distance=1.5, pitch=45,
+                    position=(0.5, 68.0, 0.5), traced=trunk)
+        self.agent.act(frame)
+        self.assertEqual(self.agent.charcoal_trunk, trunk)
 
     def test_charcoal_kit_collects_log_drop_before_searching_again(self):
         inv = [row("wooden_pickaxe", 1, 0, True), row("stick", 10, 1),

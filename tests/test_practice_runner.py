@@ -1,5 +1,7 @@
 """Regression tests for the Docker practice command and evidence isolation."""
+import json
 import subprocess
+import zipfile
 import sys
 import tempfile
 import unittest
@@ -11,6 +13,20 @@ import practice_runner as runner
 
 
 class PracticeRunnerTests(unittest.TestCase):
+    def test_release_zip_matches_policy_sources_and_offline_config(self):
+        with zipfile.ZipFile(runner.ROOT / "agent.zip") as archive:
+            self.assertCountEqual(archive.namelist(), runner.OVERLAY)
+            self.assertIsNone(archive.testzip())
+            for name in runner.OVERLAY:
+                source = (runner.ROOT / "agent" / name).read_text(encoding="utf-8")
+                packed = archive.read(name).decode("utf-8").replace("\r\n", "\n")
+                if name == "config.json":
+                    expected = json.loads(source)
+                    expected["model"] = {"name": "offline", "api_url": "", "api_key": ""}
+                    self.assertEqual(json.loads(packed), expected)
+                else:
+                    self.assertEqual(packed, source, name)
+
     def test_nested_mount_paths_and_validation_exit(self):
         with tempfile.TemporaryDirectory() as root_dir:
             root = Path(root_dir).resolve()

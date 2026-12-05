@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "agent/**"
+      - "agent.zip"
       - "tests/**"
       - "scripts/**"
       - ".github/workflows/minedojo-practice.yml"
